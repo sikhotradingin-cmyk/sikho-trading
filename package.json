@@ -15,7 +15,7 @@
     "build": "npm --workspace=packages/shared run build && npm --workspace=packages/shared-db run build && npm --workspace=packages/backend run build && npm --workspace=packages/feed-worker run build && npm --workspace=packages/ws-gateway run build",
     "build:shared": "npm --workspace=packages/shared run build",
     "build:shared-db": "npm --workspace=packages/shared-db run build",
-    "build:backend": "npm --workspace=packages/backend run build",
+    "build:backend": "npm --workspace=packages/shared-db run build && npm --workspace=packages/backend run build",
     "build:feed-worker": "npm --workspace=packages/feed-worker run build",
     "build:ws-gateway": "npm --workspace=packages/ws-gateway run build",
     "test:shared": "npm --workspace=packages/shared test",
