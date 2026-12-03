@@ -25,14 +25,76 @@ services:
         value: "true"
       - key: JWT_SECRET
         generateValue: true
+      # Production default: simulated prices. Live broker adapters require an explicit opt-in
+      # because they share a single operator-owned credential across all app users.
       - key: MARKET_DATA_PROVIDER
-        value: UPSTOX
+        value: DEMO
+      - key: ALLOW_SHARED_LIVE_FEED
+        value: "false"
       - key: UPSTOX_ANALYTICS_TOKEN
-        sync: false # Set securely in Render dashboard
+        sync: false # Set securely in Render dashboard; only used when ALLOW_SHARED_LIVE_FEED=true
+      - key: UPSTOX_ACCESS_TOKEN
+        sync: false
+      - key: SIKHO_ACCESS_MODE
+        value: FREE_LAUNCH
       - key: GOOGLE_CLIENT_ID
         value: 18709659572-6d1j4db60j60vo0a0ek5kumvv06vu4fi.apps.googleusercontent.com
       - key: ENFORCE_LOCAL_DEV_IP
         value: "false"
+      # ----------------------------------------------------------------------------------------
+      # Per-user broker connections (LIVE market data). Disabled by default; the routes do not
+      # exist unless BROKER_CONNECT_ENABLED is exactly "true". See docs/render-env.md §0.
+      # ----------------------------------------------------------------------------------------
+      - key: BROKER_CONNECT_ENABLED
+        value: "true"
+      - key: BROKER_FYERS_ENABLED
+        value: "true"
+      - key: BROKER_UPSTOX_ENABLED
+        value: "true"
+      - key: BROKER_ANGELONE_ENABLED
+        value: "true"
+      - key: BROKER_BYO_KEY_ENABLED
+        value: "true"
+      - key: BROKER_PARTNER_LOGIN_ENABLED
+        value: "false"
+      - key: BROKER_PARTNER_ALLOWLIST_EMAILS
+        value: ""
+      # Required (32 bytes, base64) before enabling the master switch. sync:false = set in dashboard.
+      - key: BROKER_TOKEN_ENC_KEY
+        sync: false
+      # Only used when a broker is connected; never sent to a client.
+      - key: FYERS_APP_ID
+        sync: false
+      - key: FYERS_SECRET
+        sync: false
+      - key: FYERS_REDIRECT_URI
+        value: "https://sikho-trading-api.onrender.com/api/v1/broker/fyers/callback"
+      - key: UPSTOX_CLIENT_ID
+        sync: false
+      - key: UPSTOX_CLIENT_SECRET
+        sync: false
+      - key: UPSTOX_REDIRECT_URI
+        value: "https://sikho-trading-api.onrender.com/api/v1/broker/upstox/callback"
+      - key: ANGELONE_API_KEY
+        sync: false
+      - key: ANGELONE_REDIRECT_URI
+        value: "https://sikho-trading-api.onrender.com/api/v1/broker/angelone/callback"
+      - key: SMARTAPI_API_KEY
+        sync: false
+      - key: SMARTAPI_CLIENT_PUBLIC_IP
+        value: "45.115.52.180"
+      - key: APP_DEEPLINK_BASE
+        value: "sikhotrading://broker-callback"
+      - key: MAX_BROKER_SESSIONS
+        value: "100"
+      - key: BROKER_FEED_IDLE_TIMEOUT_MS
+        value: "300000"
+      - key: REWARDED_ADS_ENABLED
+        value: "false"
+      - key: REFERRAL_LINKS_JSON
+        value: "[]"
+      - key: CHART_ENGINE
+        value: "TV"
 
 databases:
   - name: sikho-trading-db

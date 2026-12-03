@@ -20,6 +20,8 @@ import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.RequestConfiguration
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
+import com.google.android.gms.ads.rewarded.RewardedAd
+import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
 import com.google.android.ump.ConsentDebugSettings
 import com.google.android.ump.ConsentInformation
 import com.google.android.ump.ConsentRequestParameters
@@ -163,6 +165,42 @@ class AdMobManager(
     private var entitlementGeneration = 0L
     private var bannerImpressionCount = 0
 
+    // ---- Rewarded ad & 60-min ad-free pass -----------------------------------------
+    private var rewardedAd: RewardedAd? = null
+    private var isRewardedLoading = false
+    private var lastRewardedLoadError: String? = null
+    private var rewardedShownCount = 0
+    private var rewardedAdFreeUntilMs: Long = 0L
+    private var rewardedAdFreeLoaded = false
+
+    fun isRewardedAdConfigured(): Boolean = BuildConfig.REWARDED_AD_UNIT_ID.isNotBlank()
+
+    private fun ensureAdFreeStateLoaded() {
+        if (!rewardedAdFreeLoaded) {
+            rewardedAdFreeLoaded = true
+            rewardedAdFreeUntilMs = prefs.getLong("rewarded_ad_free_until_ms", 0L)
+        }
+    }
+
+    fun isAdFreeRewardActive(): Boolean {
+        ensureAdFreeStateLoaded()
+        return System.currentTimeMillis() < rewardedAdFreeUntilMs
+    }
+
+    fun setAdFreeUntil(epochMs: Long) {
+        ensureAdFreeStateLoaded()
+        rewardedAdFreeUntilMs = if (epochMs > 0L) epochMs else 0L
+        prefs.edit().putLong("rewarded_ad_free_until_ms", rewardedAdFreeUntilMs).apply()
+        activity.runOnUiThread {
+            if (isAdFreeRewardActive()) {
+                hideBanner()
+                lastPreloadBlockedReason = "REASON_REWARDED_AD_FREE_ACTIVE"
+            } else {
+                updateBannerVisibility()
+            }
+        }
+    }
+
     // =============================================================================
     // Consent
     // =============================================================================
@@ -264,6 +302,7 @@ class AdMobManager(
             updateBannerVisibility()
             preloadInterstitialIfEligible()
             preloadAppOpen()
+            preloadRewardedAdIfConfigured()
         }
     }
 
@@ -301,17 +340,32 @@ class AdMobManager(
     // SDK init
     // =============================================================================
 
+    private fun configuredTestDeviceIds(): List<String> {
+        val configured = BuildConfig.ADMOB_TEST_DEVICE_IDS
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val result = LinkedHashSet<String>()
+        if (BuildConfig.DEBUG) {
+            result.add(AdRequest.DEVICE_ID_EMULATOR)
+        }
+        result.addAll(configured)
+        return result.toList()
+    }
+
     private fun initMobileAdsSdk() {
         if (currentUserTier != "FREE" || !consentInformation.canRequestAds()) return
         if (isMobileAdsInitialized.get() || mobileAdsInitStatus == "INITIALIZING") return
         mobileAdsInitStatus = "INITIALIZING"
         activity.runOnUiThread {
             try {
-                if (BuildConfig.DEBUG) {
+                val testDevices = configuredTestDeviceIds()
+                if (testDevices.isNotEmpty()) {
                     val testConfig = RequestConfiguration.Builder()
-                        .setTestDeviceIds(listOf(AdRequest.DEVICE_ID_EMULATOR))
+                        .setTestDeviceIds(testDevices)
                         .build()
                     MobileAds.setRequestConfiguration(testConfig)
+                    Log.i(TAG, "Configured AdMob testDeviceIds count=${testDevices.size}")
                 }
                 MobileAds.initialize(activity) { status ->
                     isMobileAdsInitialized.set(true)
@@ -425,6 +479,11 @@ class AdMobManager(
         if (currentUserTier != "FREE") {
             hideBanner()
             if (currentUserTier == "PRO") lastPreloadBlockedReason = "REASON_PRO_TIER"
+            return
+        }
+        if (isAdFreeRewardActive()) {
+            hideBanner()
+            lastPreloadBlockedReason = "REASON_REWARDED_AD_FREE_ACTIVE"
             return
         }
         if (!canShowAdsNow()) {
@@ -683,6 +742,9 @@ class AdMobManager(
         if (currentUserTier != "FREE") {
             lastEligibilityCheckReason = "REASON_TIER_UNKNOWN"; return
         }
+        if (isAdFreeRewardActive()) {
+            lastEligibilityCheckReason = "REASON_REWARDED_AD_FREE_ACTIVE"; return
+        }
         // Trading safety exclusions (never interrupt trading workspaces or open exposure).
         if (isTradingWorkspaceOpen) {
             lastEligibilityCheckReason = "REASON_TRADING_WORKSPACE_OPEN"; return
@@ -846,6 +908,13 @@ class AdMobManager(
             put("admobAppId", manifestAdMobAppId())
             put("bannerAdUnitId", BuildConfig.BANNER_AD_UNIT_ID)
             put("interstitialAdUnitId", BuildConfig.INTERSTITIAL_AD_UNIT_ID)
+            put("rewardedAdUnitId", BuildConfig.REWARDED_AD_UNIT_ID)
+            put("rewardedConfigured", isRewardedAdConfigured())
+            put("rewardedLoaded", rewardedAd != null)
+            put("rewardedShownCount", rewardedShownCount)
+            put("rewardedAdFreeUntilMs", rewardedAdFreeUntilMs)
+            put("rewardedAdFreeActive", isAdFreeRewardActive())
+            put("lastRewardedLoadError", lastRewardedLoadError ?: JSONObject.NULL)
             put("usingOfficialTestAdUnits", BuildConfig.DEBUG)
             // Consent / SDK
             put("sdkInitialized", isMobileAdsInitialized.get())
@@ -960,7 +1029,7 @@ class AdMobManager(
         val blocked=when{
             externalAuthentication -> "AUTHENTICATION_RETURN"
             left==0L || android.os.SystemClock.elapsedRealtime()-left<30000L -> "NOT_A_NEW_FOREGROUND_VISIT"
-            !safe || currentUserTier!="FREE" || consentUpdateInFlight || isTradingWorkspaceOpen || hasOpenPositions || hasPendingOrders -> "UNSAFE_OR_AD_FREE"
+            !safe || currentUserTier!="FREE" || isAdFreeRewardActive() || consentUpdateInFlight || isTradingWorkspaceOpen || hasOpenPositions || hasPendingOrders -> "UNSAFE_OR_AD_FREE"
             activity.isFinishing || activity.isDestroyed || foregroundStartedAt==0L -> "ACTIVITY_NOT_READY"
             (activity.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager).isKeyguardLocked -> "DEVICE_LOCKED"
             fullscreenShowing || now-prefs.getLong("last_fullscreen_impression",0L)<MIN_FOREGROUND_MS -> "SHARED_FULLSCREEN_COOLDOWN"
@@ -1012,10 +1081,132 @@ class AdMobManager(
         bannerAdView?.pause()
     }
 
+    // =============================================================================
+    // Rewarded Ad (opt-in "Watch ad = 60 min ad-free", respects UMP consent)
+    // =============================================================================
+
+    private fun preloadRewardedAdIfConfigured() {
+        val unitId = BuildConfig.REWARDED_AD_UNIT_ID
+        if (unitId.isBlank() || currentUserTier != "FREE" || !canShowAdsNow()) return
+        if (rewardedAd != null || isRewardedLoading) return
+        isRewardedLoading = true
+        val gen = entitlementGeneration
+        RewardedAd.load(
+            activity,
+            unitId,
+            AdRequest.Builder().build(),
+            object : RewardedAdLoadCallback() {
+                override fun onAdLoaded(ad: RewardedAd) {
+                    if (gen != entitlementGeneration) return
+                    isRewardedLoading = false
+                    rewardedAd = ad
+                    lastRewardedLoadError = null
+                    Log.i(TAG, "RewardedAd preloaded.")
+                }
+
+                override fun onAdFailedToLoad(error: LoadAdError) {
+                    if (gen != entitlementGeneration) return
+                    isRewardedLoading = false
+                    rewardedAd = null
+                    lastRewardedLoadError = "code=${error.code}; message=${error.message}"
+                    Log.w(TAG, "RewardedAd preload failed: $lastRewardedLoadError")
+                }
+            }
+        )
+    }
+
+    fun showRewardedAd(onResult: (Boolean, String?) -> Unit) {
+        activity.runOnUiThread {
+            val unitId = BuildConfig.REWARDED_AD_UNIT_ID
+            if (unitId.isBlank()) {
+                onResult(false, "REWARDED_UNIT_NOT_CONFIGURED")
+                return@runOnUiThread
+            }
+            if (activity.isFinishing || activity.isDestroyed) {
+                onResult(false, "ACTIVITY_NOT_READY")
+                return@runOnUiThread
+            }
+            if (!canShowAdsNow()) {
+                onResult(false, "CONSENT_OR_SDK_NOT_READY")
+                return@runOnUiThread
+            }
+            if (fullscreenShowing) {
+                onResult(false, "FULLSCREEN_AD_ALREADY_SHOWING")
+                return@runOnUiThread
+            }
+
+            val presentAd: (RewardedAd) -> Unit = { ad ->
+                var rewardEarned = false
+                var completed = false
+                fullscreenShowing = true
+                ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+                    override fun onAdShowedFullScreenContent() {
+                        rewardedShownCount++
+                        Log.i(TAG, "RewardedAd displayed.")
+                    }
+
+                    override fun onAdDismissedFullScreenContent() {
+                        fullscreenShowing = false
+                        if (!completed) {
+                            completed = true
+                            onResult(rewardEarned, if (rewardEarned) null else "DISMISSED_WITHOUT_REWARD")
+                        }
+                        preloadRewardedAdIfConfigured()
+                    }
+
+                    override fun onAdFailedToShowFullScreenContent(adError: com.google.android.gms.ads.AdError) {
+                        fullscreenShowing = false
+                        lastRewardedLoadError = "display code=${adError.code}; message=${adError.message}"
+                        if (!completed) {
+                            completed = true
+                            onResult(false, "SHOW_FAILED:${adError.code}")
+                        }
+                        preloadRewardedAdIfConfigured()
+                    }
+                }
+                ad.show(activity) { _ ->
+                    rewardEarned = true
+                }
+            }
+
+            val ready = rewardedAd
+            if (ready != null) {
+                rewardedAd = null
+                presentAd(ready)
+                return@runOnUiThread
+            }
+
+            isRewardedLoading = true
+            RewardedAd.load(
+                activity,
+                unitId,
+                AdRequest.Builder().build(),
+                object : RewardedAdLoadCallback() {
+                    override fun onAdLoaded(ad: RewardedAd) {
+                        isRewardedLoading = false
+                        lastRewardedLoadError = null
+                        if (activity.isFinishing || activity.isDestroyed) {
+                            onResult(false, "ACTIVITY_NOT_READY")
+                            return
+                        }
+                        presentAd(ad)
+                    }
+
+                    override fun onAdFailedToLoad(error: LoadAdError) {
+                        isRewardedLoading = false
+                        lastRewardedLoadError = "code=${error.code}; message=${error.message}"
+                        onResult(false, "LOAD_FAILED:${error.code}")
+                    }
+                }
+            )
+        }
+    }
+
     fun onDestroy() {
         retryHandler.removeCallbacksAndMessages(null)
         destroyBanner()
         interstitialAd = null
         appOpenAd=null
+        rewardedAd = null
     }
 }

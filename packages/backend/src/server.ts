@@ -1,3 +1,9 @@
+import {
+  createRedisService,
+  createMongoService,
+  createMysqlService,
+  MultiDatabaseHealthService,
+} from '@trading/shared-db';
 import { Readable } from 'node:stream';
 import { historyBounds, readTradeHistory } from './history.js';
 import { previewRetentionCleanup, executeRetentionCleanup, startRetentionCron } from './engine/retention-service.js';
@@ -27,7 +33,14 @@ import {
   UserTier,
   validateResetCapitalAmount,
 } from '@trading/shared';
-import { config, isPlaceholderCredential, validateSmartApiEnv, validateUpstoxEnv } from './config.js';
+import {
+  config,
+  isPartnerLoginAllowedForUser,
+  isPlaceholderCredential,
+  type ReferralLinkItem,
+  validateSmartApiEnv,
+  validateUpstoxEnv,
+} from './config.js';
 import { DeterministicProvider } from './providers/deterministic-provider.js';
 import { IMarketDataProvider } from './providers/types.js';
 import { SmartAPIAdapter, isIndianMarketOpen } from './providers/smartapi-adapter.js';
@@ -38,6 +51,8 @@ import { initializeDatabase, IDatabase } from './db/database.js';
 import { PostgresRepository } from './db/postgres-repository.js';
 import { BillingService } from './monetization/billing-service.js';
 import { AdsCoordinator } from './monetization/ads-coordinator.js';
+import { createBrokerRuntime, type BrokerRuntime } from './broker/index.js';
+import { maskClientId, registerBrokerRoutes, resolveBrokerRedirectUri } from './broker/routes.js';
 import { FormingCandleTracker } from './market/forming-candles.js';
 import { WebSocket } from 'ws';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -90,9 +105,59 @@ export function validateGoogleIdTokenPayload(
   return { ok: true };
 }
 
+export const DEFAULT_ALLOWED_ORIGINS = [
+  'https://appassets.androidplatform.net',
+  'https://sikhotrading.in',
+  'https://www.sikhotrading.in',
+  'https://app.sikhotrading.in',
+  'capacitor://localhost',
+  'http://localhost',
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://localhost:4000',
+];
+
+export function isAllowedRequestOrigin(
+  origin: string | undefined,
+  nodeEnv: string = process.env.NODE_ENV || 'development',
+  corsOriginEnv: string | undefined = process.env.CORS_ORIGIN
+): boolean {
+  if (!origin) return true;
+  if (corsOriginEnv && corsOriginEnv.trim().length > 0) {
+    const allowed = corsOriginEnv
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== '*');
+    return allowed.includes(origin);
+  }
+  if (nodeEnv !== 'production') return true;
+  if (DEFAULT_ALLOWED_ORIGINS.includes(origin)) return true;
+  if (origin.startsWith('https://') && origin.endsWith('.sikhotrading.in')) return true;
+  return false;
+}
+
+export interface BuildServerOptions {
+  /**
+   * Injected broker HTTP transport. Tests pass a mock so no real broker network call is made.
+   * Production leaves this undefined and the providers use the global `fetch`.
+   */
+  brokerFetchImpl?: typeof fetch;
+  /** Injected broker WebSocket constructor, same purpose. */
+  brokerWebSocketImpl?: any;
+  /** Optional injected broker runtime for tests exercising flag-ON routes without mutating env. */
+  brokerRuntime?: BrokerRuntime | null;
+  /** Optional overrides for app-config flags in tests. */
+  rewardedAdsEnabled?: boolean;
+  referralLinks?: ReferralLinkItem[];
+  chartEngine?: 'TV';
+  /** Optional NODE_ENV override for testing production CORS/WS origin enforcement. */
+  corsNodeEnv?: string;
+}
+
 export async function buildServer(
   customDb?: IDatabase,
-  customProviderMode?: 'UPSTOX' | 'SMARTAPI' | 'DEMO'
+  customProviderMode?: 'UPSTOX' | 'SMARTAPI' | 'DEMO',
+  buildOptions?: BuildServerOptions
 ): Promise<{
   app: FastifyInstance;
   provider: IMarketDataProvider;
@@ -101,12 +166,17 @@ export async function buildServer(
   repo: PostgresRepository;
   db: IDatabase;
   billingService: BillingService;
+  /** Null when BROKER_CONNECT_ENABLED is not "true". */
+  brokerRuntime: BrokerRuntime | null;
 }> {
   const app = Fastify({ logger: false, trustProxy: true });
 
-  const corsOrigin = process.env.CORS_ORIGIN
-    ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim())
-    : true;
+  const effectiveCorsNodeEnv = buildOptions?.corsNodeEnv ?? process.env.NODE_ENV ?? 'development';
+
+  const corsOrigin = (origin: string | undefined, cb: (err: Error | null, allow: boolean) => void) => {
+    cb(null, isAllowedRequestOrigin(origin, effectiveCorsNodeEnv, process.env.CORS_ORIGIN));
+  };
+
   await app.register(cors, { origin: corsOrigin, exposedHeaders: ['Retry-After'] });
   await app.register(jwt, { secret: config.jwtSecret });
   await app.register(websocket);
@@ -180,34 +250,107 @@ export async function buildServer(
   // database), never the production DATABASE_URL that may be present in a shell or .env file.
   const db = customDb || (await initializeDatabase(config.databaseUrl));
   const repo = new PostgresRepository(db);
+
+  // Polyglot Specialized Database Services (Redis, MongoDB, MySQL, MultiDb Health)
+  const redisService = createRedisService(process.env.REDIS_URL);
+  const mongoService = createMongoService(process.env.MONGODB_URI);
+  const mysqlService = createMysqlService(process.env.MYSQL_URL);
+  const multiDbHealth = new MultiDatabaseHealthService(redisService, db, mongoService, mysqlService);
   const accountEngine = new VirtualAccountEngine();
   const simEngine = new SimulationEngine(repo);
   const billingService = new BillingService(db);
   await simEngine.restorePendingOrders();
   const adsCoordinator = new AdsCoordinator();
 
+  // ---------------------------------------------------------------------------------------------
+  // Per-user broker connections (LIVE market data).
+  //
+  // `createBrokerRuntime` returns null when BROKER_CONNECT_ENABLED is not "true", and in that case
+  // `registerBrokerRoutes` is never called, so none of the /api/v1/broker/* or /api/v1/data-mode
+  // routes exist. A missing BROKER_TOKEN_ENC_KEY while the flag IS on throws here, which is a
+  // deliberate fail-fast: user tokens must never be written to the DB unencrypted.
+  // ---------------------------------------------------------------------------------------------
+  const brokerRuntime =
+    buildOptions?.brokerRuntime !== undefined
+      ? buildOptions.brokerRuntime
+      : createBrokerRuntime({
+          db,
+          fetchImpl: buildOptions?.brokerFetchImpl,
+          webSocketImpl: buildOptions?.brokerWebSocketImpl,
+        });
+  const effectiveRewardedAdsEnabled = buildOptions?.rewardedAdsEnabled ?? config.rewardedAdsEnabled;
+  const effectiveReferralLinks = buildOptions?.referralLinks ?? config.referralLinks;
+  const effectiveChartEngine = buildOptions?.chartEngine ?? config.chartEngine;
+  const accountToUserId = new Map<string, string>();
+  repo.dataSourceResolver = (accountId: string) => {
+    if (!brokerRuntime) return 'PRACTICE';
+    const uid = accountToUserId.get(accountId);
+    return uid && brokerRuntime.feedManager.hasLiveSession(uid) ? 'LIVE_BROKER' : 'PRACTICE';
+  };
+  if (brokerRuntime) {
+    console.log(
+      `[broker] Broker connections enabled. Ready: ${brokerRuntime.enabledBrokers.join(', ') || 'none (configure credentials)'}. ` +
+        `Max live sessions: ${brokerRuntime.feedManager.maxSessionCount}.`
+    );
+  } else {
+    console.log('[broker] Broker connections disabled (BROKER_CONNECT_ENABLED is not "true").');
+  }
+
   const isNodeTestContext = Boolean(process.env.NODE_TEST_CONTEXT) && !customProviderMode;
 
-  // Initialize Providers
+  // ---------------------------------------------------------------------------------------------
+  // Shared-token live feed gate.
+  //
+  // UpstoxAdapter and SmartAPIAdapter authenticate with ONE operator-owned broker credential for
+  // every app user. Serving a shared third-party token to the public application is both a broker
+  // agreement violation and a single point of failure, so a live feed is only ever activated when
+  // the deployment explicitly sets ALLOW_SHARED_LIVE_FEED=true. Everything else resolves to the
+  // deterministic DEMO provider.
+  //
+  // An explicit `customProviderMode` argument (tests / in-process harnesses) still wins, because
+  // those callers construct isolated adapters and never point at a production credential.
+  // ---------------------------------------------------------------------------------------------
+  const configuredMode: 'UPSTOX' | 'SMARTAPI' | 'DEMO' = isNodeTestContext
+    ? 'DEMO'
+    : config.providerMode;
+  const sharedLiveFeedAllowed = isNodeTestContext || config.allowSharedLiveFeed;
+
+  let sharedLiveFeedBlockedReason: string | null = null;
+  if (!isNodeTestContext && configuredMode !== 'DEMO' && !sharedLiveFeedAllowed) {
+    sharedLiveFeedBlockedReason =
+      `MARKET_DATA_PROVIDER=${configuredMode} was requested but ALLOW_SHARED_LIVE_FEED is not "true". ` +
+      'Shared broker tokens must never back a public deployment. Falling back to DEMO (simulated prices).';
+    console.warn(`[market-data] ${sharedLiveFeedBlockedReason}`);
+  }
+
+  const effectiveMode: 'UPSTOX' | 'SMARTAPI' | 'DEMO' =
+    customProviderMode || (sharedLiveFeedAllowed ? configuredMode : 'DEMO');
+
+  if (config.nodeEnv === 'production' && effectiveMode === 'DEMO') {
+    console.warn(
+      '[market-data] Serving SIMULATED prices (DEMO provider). ' +
+        'Set ALLOW_SHARED_LIVE_FEED=true together with MARKET_DATA_PROVIDER only if you hold the ' +
+        'broker licence for shared-account data redistribution.'
+    );
+  }
+
+  // Initialize Providers. Only the selected live adapter is initialised, so an unused adapter can
+  // never open a session or leak diagnostics into the startup log.
   const demoProvider = new DeterministicProvider();
   await demoProvider.init();
 
   const smartApiAdapter = new SmartAPIAdapter(isNodeTestContext ? {} : config.smartApi);
-  if (!isNodeTestContext && (customProviderMode === 'SMARTAPI' || config.providerMode === 'SMARTAPI')) {
+  if (effectiveMode === 'SMARTAPI') {
     await smartApiAdapter.init();
   }
 
   const upstoxAdapter = new UpstoxAdapter(isNodeTestContext ? {} : config.upstox);
-  if (
-    customProviderMode === 'UPSTOX' ||
-    (!isNodeTestContext && (config.providerMode === 'UPSTOX' || !config.providerMode))
-  ) {
+  if (effectiveMode === 'UPSTOX') {
     await upstoxAdapter.init();
   }
 
   // Resolve Active Provider without silent cross-provider fallback
   let activeProvider: IMarketDataProvider = demoProvider;
-  const effectiveMode = customProviderMode || (isNodeTestContext ? 'DEMO' : config.providerMode || 'UPSTOX');
   if (effectiveMode === 'UPSTOX') {
     activeProvider = upstoxAdapter;
   } else if (effectiveMode === 'SMARTAPI') {
@@ -216,14 +359,27 @@ export async function buildServer(
     activeProvider = demoProvider;
   }
 
+  if (sharedLiveFeedBlockedReason) {
+    console.warn(`[market-data] Active provider: ${activeProvider.providerId} (DEMO fallback)`);
+  }
+
   // Sync default instruments to PostgreSQL
   const instruments = await activeProvider.getInstruments();
   await repo.syncInstruments(instruments);
 
   app.addHook('onClose', async () => {
+    // Drop every per-user broker socket and its in-memory tick cache before the DB pool closes.
+    if (brokerRuntime) {
+      await brokerRuntime.feedManager.closeAll().catch(() => {
+        /* shutdown must not throw */
+      });
+    }
     await demoProvider.dispose();
     await smartApiAdapter.dispose();
     await upstoxAdapter.dispose();
+    await redisService.close();
+    await mongoService.close();
+    await mysqlService.close();
     await db.close();
   });
 
@@ -301,9 +457,15 @@ export async function buildServer(
       if(!isSnapshot){
         simEngine.onMarketTick(quote).catch(() => { });
         formingTracker.applyTick(quote);
+        // Multi-node sync: write to Redis Quote Hash and Pub/Sub for ws-gateway cluster
+        redisService.setQuote(globalId, quote).catch(() => {});
+        redisService.publishTick(globalId, quote).catch(() => {});
       }
       const msg = JSON.stringify({ type: 'QUOTE_TICK', data: quote, isSnapshot });
       for (const client of wsClients) {
+        if (client.userId && brokerRuntime?.feedManager.hasLiveSession(client.userId)) {
+          continue;
+        }
         if (client.subscriptions.has(globalId) || client.subscriptions.has(quote.globalId)) {
           if (client.ws.readyState === WebSocket.OPEN) {
             client.ws.send(msg);
@@ -316,6 +478,42 @@ export async function buildServer(
     engineSubscribedIds.add(globalId);
     engineSubscriptionReleases.set(globalId, release);
   };
+
+  if (brokerRuntime) {
+    brokerRuntime.feedManager.setManagerListeners({
+      onSessionTick: (userId, quote) => {
+        const msg = JSON.stringify({
+          type: 'QUOTE_TICK',
+          data: quote,
+          isSnapshot: false,
+          dataSource: 'LIVE_BROKER',
+        });
+        for (const client of wsClients) {
+          if (client.userId !== userId) continue;
+          if (client.subscriptions.has(quote.globalId) && client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(msg);
+            wsTicksEmitted += 1;
+            lastWsEmitTime = Date.now();
+          }
+        }
+      },
+      onSessionExpired: (userId, broker, reason) => {
+        const msg = JSON.stringify({
+          type: 'broker_expired',
+          broker: broker.toLowerCase(),
+          reason,
+          mode: 'PRACTICE',
+          serverTimestamp: Date.now(),
+        });
+        for (const client of wsClients) {
+          if (client.userId !== userId) continue;
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(msg);
+          }
+        }
+      },
+    });
+  }
 
   const releaseUnusedEngineSubscriptions = async () => {
     // Keep engine feeds for real open exposure and pending orders even if every UI closes.
@@ -400,7 +598,231 @@ export async function buildServer(
             updateUrl: process.env.SIKHO_UPDATE_URL || 'https://sikhotrading.in/',
           }
         : null,
+      brokerSessions: brokerRuntime ? brokerRuntime.feedManager.getMetrics() : null,
     };
+  });
+
+  // Server-driven app feature flags, broker availability, referral links, and active data mode
+  const extractOptionalUser = (req: any): { userId: string; email?: string } | null => {
+    const rawAuth = String(req.headers?.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    if (!rawAuth) return null;
+    try {
+      const decoded: any = (app as any).jwt.verify(rawAuth);
+      if (!decoded?.userId) return null;
+      return {
+        userId: String(decoded.userId),
+        email: decoded?.email ? String(decoded.email) : undefined,
+      };
+    } catch {
+      return null;
+    }
+  };
+  const extractOptionalUserId = (req: any): string | null => extractOptionalUser(req)?.userId ?? null;
+
+  app.get('/api/v1/app-config', async (req: any, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    const authUser = extractOptionalUser(req);
+    const userId = authUser?.userId ?? null;
+    const brokerConnectEnabled = Boolean(brokerRuntime);
+    const brokerByoKeyEnabled = Boolean(brokerRuntime && config.broker.byoKeyEnabled);
+    let userEmail = authUser?.email ?? null;
+    if (
+      brokerRuntime &&
+      userId &&
+      !userEmail &&
+      config.broker.partnerAllowlistEmails.length > 0 &&
+      !config.broker.partnerLoginEnabled
+    ) {
+      userEmail = await brokerRuntime.repository.findUserEmail(userId).catch(() => null);
+    }
+    const brokerPartnerLoginEnabled = Boolean(
+      brokerRuntime && isPartnerLoginAllowedForUser(config.broker, userEmail)
+    );
+    let dataMode: 'PRACTICE' | 'LIVE_BROKER' = 'PRACTICE';
+    let connectedBroker: string | null = null;
+
+    const userConnectionsByBroker = new Map<string, string>();
+    const userByoAppsByBroker = new Map<string, { clientIdMasked: string }>();
+    if (brokerRuntime && userId) {
+      try {
+        const connections = await brokerRuntime.repository.listForUser(userId);
+        for (const c of connections) {
+          if (!userConnectionsByBroker.has(c.broker)) {
+            userConnectionsByBroker.set(c.broker, c.status);
+          }
+        }
+        const userApps = await brokerRuntime.repository.listActiveUserApps(userId);
+        for (const appRow of userApps) {
+          let masked = '****';
+          try {
+            const cid = brokerRuntime.vault.decrypt({
+              ciphertextB64: appRow.encryptedClientId,
+              ivB64: appRow.clientIdIv,
+              authTagB64: appRow.clientIdTag,
+              keyVersion: appRow.keyVersion,
+            });
+            masked = maskClientId(cid);
+          } catch {
+            masked = '****';
+          }
+          userByoAppsByBroker.set(appRow.broker, { clientIdMasked: masked });
+        }
+        const session = brokerRuntime.feedManager.getStatus(userId);
+        if (brokerRuntime.feedManager.hasLiveSession(userId) && session.broker) {
+          dataMode = 'LIVE_BROKER';
+          connectedBroker = session.broker.toLowerCase();
+        } else {
+          const activeConn = connections.find((c) => c.status === 'ACTIVE');
+          if (activeConn) {
+            connectedBroker = activeConn.broker.toLowerCase();
+          }
+        }
+      } catch {
+        // Degrade safely to PRACTICE if broker status lookup fails
+      }
+    }
+
+    const brokers = brokerConnectEnabled && brokerRuntime
+      ? [
+          {
+            id: 'upstox',
+            name: 'Upstox',
+            enabled: brokerRuntime.enabledBrokers.includes('UPSTOX'),
+            byoEnabled: (brokerRuntime.byoEnabledBrokers ?? brokerRuntime.enabledBrokers).includes('UPSTOX'),
+            partnerEnabled: brokerPartnerLoginEnabled && (brokerRuntime.partnerEnabledBrokers ?? brokerRuntime.enabledBrokers).includes('UPSTOX'),
+            hasByoApp: userByoAppsByBroker.has('UPSTOX'),
+            clientIdMasked: userByoAppsByBroker.get('UPSTOX')?.clientIdMasked ?? null,
+            redirectUri: resolveBrokerRedirectUri('UPSTOX'),
+            status: !brokerRuntime.enabledBrokers.includes('UPSTOX')
+              ? 'DISABLED'
+              : userConnectionsByBroker.get('UPSTOX') === 'ACTIVE'
+                ? 'CONNECTED'
+                : userConnectionsByBroker.get('UPSTOX') === 'EXPIRED'
+                  ? 'EXPIRED'
+                  : 'AVAILABLE',
+          },
+          {
+            id: 'fyers',
+            name: 'Fyers',
+            enabled: brokerRuntime.enabledBrokers.includes('FYERS'),
+            byoEnabled: (brokerRuntime.byoEnabledBrokers ?? brokerRuntime.enabledBrokers).includes('FYERS'),
+            partnerEnabled: brokerPartnerLoginEnabled && (brokerRuntime.partnerEnabledBrokers ?? brokerRuntime.enabledBrokers).includes('FYERS'),
+            hasByoApp: userByoAppsByBroker.has('FYERS'),
+            clientIdMasked: userByoAppsByBroker.get('FYERS')?.clientIdMasked ?? null,
+            redirectUri: resolveBrokerRedirectUri('FYERS'),
+            status: !brokerRuntime.enabledBrokers.includes('FYERS')
+              ? 'COMING_SOON'
+              : userConnectionsByBroker.get('FYERS') === 'ACTIVE'
+                ? 'CONNECTED'
+                : userConnectionsByBroker.get('FYERS') === 'EXPIRED'
+                  ? 'EXPIRED'
+                  : 'AVAILABLE',
+          },
+          {
+            id: 'angelone',
+            name: 'Angel One SmartAPI',
+            enabled: brokerRuntime.enabledBrokers.includes('ANGELONE'),
+            byoEnabled: (brokerRuntime.byoEnabledBrokers ?? brokerRuntime.enabledBrokers).includes('ANGELONE'),
+            partnerEnabled: Boolean(
+              brokerPartnerLoginEnabled &&
+                brokerRuntime.enabledBrokers.includes('ANGELONE') &&
+                config.broker.angelone?.appId &&
+                !isPlaceholderCredential(config.broker.angelone.appId)
+            ),
+            hasByoApp: false,
+            clientIdMasked: null,
+            redirectUri: resolveBrokerRedirectUri('ANGELONE'),
+            status: !brokerRuntime.enabledBrokers.includes('ANGELONE')
+              ? 'COMING_SOON'
+              : userConnectionsByBroker.get('ANGELONE') === 'ACTIVE'
+                ? 'CONNECTED'
+                : userConnectionsByBroker.get('ANGELONE') === 'EXPIRED'
+                  ? 'EXPIRED'
+                  : 'AVAILABLE',
+          },
+        ]
+      : [];
+
+    const referral = effectiveReferralLinks.map((item) => ({
+      broker: item.broker.toLowerCase(),
+      label: item.label,
+      url: item.url,
+    }));
+
+    return {
+      brokerConnectEnabled,
+      brokerByoKeyEnabled,
+      brokerPartnerLoginEnabled,
+      brokers,
+      referral,
+      rewardedAdsEnabled: effectiveRewardedAdsEnabled,
+      chartEngine: effectiveChartEngine,
+      dataMode,
+      connectedBroker,
+    };
+  });
+
+  // Minimal referral click telemetry: (user_id, broker, ts), rate-limited, deleted on account deletion
+  const VALID_REFERRAL_BROKERS = new Set(['upstox', 'fyers', 'angelone']);
+  app.post('/api/v1/referral/click', async (req: any, reply) => {
+    const userId = extractOptionalUserId(req);
+    const rateKey = `referral:click:${userId || req.ip}`;
+    const rl = checkRateLimit(rateKey, 20, 60000, 60000);
+    if (!rl.allowed) {
+      reply.header('Retry-After', rl.retryAfterSec);
+      return reply.status(429).send({
+        error: rl.error,
+        code: 'ERR_RATE_LIMIT_EXCEEDED',
+        retryAfter: rl.retryAfterSec,
+      });
+    }
+
+    const body = (req.body || {}) as { broker?: string };
+    const broker = String(body.broker || '').trim().toLowerCase();
+    if (!VALID_REFERRAL_BROKERS.has(broker)) {
+      return reply.status(400).send({
+        error: 'Unknown broker. Supported: upstox, fyers, angelone.',
+        code: 'ERR_INVALID_BROKER',
+      });
+    }
+
+    const now = Date.now();
+    await db.query(
+      'INSERT INTO referral_clicks (id, user_id, broker, created_at) VALUES ($1, $2, $3, $4)',
+      [randomUUID(), userId || 'anonymous', broker, now]
+    );
+    return { recorded: true, broker, ts: now };
+  });
+
+  // Polyglot Multi-Database Readiness Check (Redis, Postgres, Mongo, MySQL)
+  app.get('/health/ready', async (_req, reply) => {
+    const report = await multiDbHealth.checkHealth();
+    const httpStatus = report.status === 'DOWN' ? 503 : 200;
+    return reply.status(httpStatus).send(report);
+  });
+
+  // Admin User Directory (MySQL read-optimized lookup with PostgreSQL fallback)
+  app.get('/api/v1/admin/users', async (req: any) => {
+    const query = req.query as { q?: string; page?: string; limit?: string };
+    const page = Math.max(1, parseInt(query.page || '1', 10));
+    const limit = Math.min(100, Math.max(1, parseInt(query.limit || '20', 10)));
+    return mysqlService.searchUsers(query.q, page, limit);
+  });
+
+  // sikhotrading.in Web Content: Courses & Articles
+  app.get('/api/v1/web/courses', async () => {
+    return { courses: await mysqlService.listCourses() };
+  });
+
+  app.get('/api/v1/web/courses/:id', async (req: any, reply) => {
+    const course = await mysqlService.getCourse(req.params.id);
+    if (!course) return reply.status(404).send({ error: 'Course not found' });
+    return { course };
+  });
+
+  app.get('/api/v1/web/articles', async (req: any) => {
+    const category = (req.query as any)?.category;
+    return { articles: await mysqlService.listArticles(category) };
   });
 
   // 1. Health & Feed Status
@@ -467,6 +889,16 @@ export async function buildServer(
 
     const token = app.jwt.sign({ userId, accountId: account.id, name: userName, isDevAccount: true });
 
+    // Sync to MySQL users_directory
+    mysqlService.upsertUser({
+      userId,
+      email: `${rawUserId}@dev.tradingzone.local`,
+      name: userName,
+      platformSource: 'android',
+      authProvider: 'dev',
+      lastLoginAt: Date.now(),
+    }).catch(() => {});
+
     return {
       token,
       user: {
@@ -517,6 +949,16 @@ export async function buildServer(
         email: user.email,
         isDevAccount: false,
       });
+
+      // Sync to MySQL users_directory
+      mysqlService.upsertUser({
+        userId: user.id,
+        email: user.email,
+        name: user.name,
+        platformSource: (req.headers['x-client-platform'] as any) === 'web' ? 'web' : 'android',
+        authProvider: 'email',
+        lastLoginAt: Date.now(),
+      }).catch(() => {});
 
       return {
         token,
@@ -594,6 +1036,16 @@ export async function buildServer(
         email: user.email,
         isDevAccount: false,
       });
+
+      // Sync to MySQL users_directory
+      mysqlService.upsertUser({
+        userId: user.id,
+        email: user.email,
+        name: user.name,
+        platformSource: (req.headers['x-client-platform'] as any) === 'web' ? 'web' : 'android',
+        authProvider: 'email',
+        lastLoginAt: Date.now(),
+      }).catch(() => {});
 
       return {
         token,
@@ -737,6 +1189,18 @@ export async function buildServer(
         isDevAccount: false,
       });
 
+      // Sync to MySQL users_directory
+      mysqlService.upsertUser({
+        userId: user.id,
+        email: user.email,
+        name: user.name,
+        googleSub: String(payload.sub),
+        avatarUrl: user.avatarUrl,
+        platformSource: (req.headers['x-client-platform'] as any) === 'web' ? 'web' : 'android',
+        authProvider: 'google',
+        lastLoginAt: Date.now(),
+      }).catch(() => {});
+
       authStage = 'SESSION_ISSUED';
       return {
         token,
@@ -858,6 +1322,11 @@ export async function buildServer(
     }
   });
 
+  // Register per-user broker routes AFTER app.decorate('authenticate') so preHandler is defined
+  if (brokerRuntime) {
+    registerBrokerRoutes(app, brokerRuntime, { checkRateLimit });
+  }
+
   // 2F. Authenticated Session Profile
   app.get('/api/v1/auth/me', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
     const user = await repo.getUserById(req.user.userId);
@@ -894,6 +1363,18 @@ export async function buildServer(
       entitlement,
       access: resolveAccessPolicy(entitlement.tier),
     };
+  });
+
+  // sikhotrading.in Referrals
+  app.get('/api/v1/web/referrals', { preHandler: [(app as any).authenticate] }, async (req: any) => {
+    return mysqlService.getReferralSummary(req.user.userId);
+  });
+
+  app.post('/api/v1/web/referrals', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
+    const body = (req.body as any) || {};
+    if (!body.referralCode) return reply.status(400).send({ error: 'Missing referralCode' });
+    const ref = await mysqlService.createReferral(body.referrerUserId || 'system', req.user.userId, body.referralCode);
+    return { success: true, referral: ref };
   });
 
   // 3. Instruments Master with Search, Multi-Facet Filtering, and Pagination
@@ -1240,6 +1721,68 @@ export async function buildServer(
     const to = query.to ? parseInt(query.to, 10) : undefined;
     const requestId = (req.headers['x-request-id'] as string) || req.id || randomUUID();
 
+    // If the authenticated user is currently in LIVE_BROKER mode, serve historical candles
+    // directly from THAT user's connected broker account (never cached/shared across users).
+    const authedUserId = extractOptionalUserId(req);
+    if (brokerRuntime && authedUserId && brokerRuntime.feedManager.hasLiveSession(authedUserId)) {
+      reply.header('Cache-Control', 'private, no-store');
+      try {
+        const activeConn = await brokerRuntime.repository.findAnyActive(authedUserId);
+        const brokerProv = activeConn ? brokerRuntime.providers.get(activeConn.broker) : undefined;
+        if (activeConn && brokerProv) {
+          const accessToken = brokerRuntime.vault.decrypt({
+            ciphertextB64: activeConn.encryptedAccessToken,
+            ivB64: activeConn.iv,
+            authTagB64: activeConn.authTag,
+            keyVersion: activeConn.keyVersion,
+          });
+          const liveCandles = await brokerProv.fetchHistorical(
+            {
+              userId: authedUserId,
+              broker: activeConn.broker,
+              accessToken,
+              brokerUserId: activeConn.brokerUserId ?? undefined,
+              expiresAt: activeConn.expiresAt,
+            },
+            {
+              globalId: canonicalGlobalId,
+              timeframe,
+              from,
+              to: before ?? to,
+              limit: limit || 300,
+            }
+          );
+          const userQuote = brokerRuntime.feedManager.getQuote(authedUserId, canonicalGlobalId);
+          return {
+            globalId: query.globalId,
+            timeframe,
+            range: query.range || null,
+            candles: liveCandles,
+            hasMore: false,
+            earliestTime: liveCandles.length > 0 ? liveCandles[0].time : null,
+            latestTime: liveCandles.length > 0 ? liveCandles[liveCandles.length - 1].time : null,
+            prevSessionClose: userQuote?.close || (liveCandles.length > 1 ? liveCandles[0].close : null),
+            latestQuote: userQuote,
+            dataSource: 'LIVE_BROKER',
+            feedHealth: {
+              ...activeProvider.getFeedHealth(),
+              source: activeConn.broker,
+              isSimulated: false,
+            },
+            diagnostics: {
+              requestId,
+              serverTimestamp: Date.now(),
+              providerId: activeConn.broker,
+              candleCount: liveCandles.length,
+              dataSource: 'LIVE_BROKER',
+            },
+          };
+        }
+      } catch {
+        // Fall through cleanly to activeProvider if broker historical fetch fails transiently
+      }
+    }
+
     const mergeFormingBar = (bars: any[]) => {
       if (before || to) return { candles: bars, formingMerged: false };
       const formingBar =
@@ -1368,6 +1911,25 @@ export async function buildServer(
       }
     }
 
+    const quoteUserId = extractOptionalUserId(req);
+    if (brokerRuntime && quoteUserId && brokerRuntime.feedManager.hasLiveSession(quoteUserId)) {
+      const userQuote = brokerRuntime.feedManager.getQuote(quoteUserId, query.globalId);
+      if (userQuote) {
+        reply.header('Cache-Control', 'private, no-store');
+        return {
+          quote: userQuote,
+          dataSource: 'LIVE_BROKER',
+          feedHealth: {
+            ...activeProvider.getFeedHealth(),
+            source: userQuote.source || 'UPSTOX',
+            isSimulated: false,
+          },
+          requestId: req.id,
+          serverTimestamp: Date.now(),
+        };
+      }
+    }
+
     const quote = await activeProvider.getQuote(query.globalId);
     if (!quote) {
       return reply.status(404).send({ error: 'Quote not found' });
@@ -1381,7 +1943,10 @@ export async function buildServer(
     if (!query.instrumentId) {
       return reply.status(400).send({ error: 'Missing instrumentId query parameter' });
     }
-    const drawings = await repo.getDrawings(req.user.userId, query.instrumentId);
+    let drawings = await mongoService.getDrawings(req.user.userId, query.instrumentId);
+    if (!drawings || drawings.length === 0) {
+      drawings = await repo.getDrawings(req.user.userId, query.instrumentId);
+    }
     return { instrumentId: query.instrumentId, drawings };
   });
 
@@ -1390,6 +1955,7 @@ export async function buildServer(
     if (!body.instrumentId) {
       return reply.status(400).send({ error: 'Missing instrumentId' });
     }
+    await mongoService.saveDrawings(req.user.userId, body.instrumentId, body.drawings || []);
     await repo.saveDrawings(req.user.userId, body.instrumentId, body.drawings || []);
     return { success: true, instrumentId: body.instrumentId, count: (body.drawings || []).length };
   });
@@ -1610,6 +2176,7 @@ export async function buildServer(
   app.post('/api/v1/orders/place', { preHandler: [(app as any).authenticate, requireSupportedAppVersion] }, async (req: any, reply) => {
     const accountId = req.user.accountId;
     const userId = req.user.userId;
+    if (accountId && userId) accountToUserId.set(accountId, userId);
 
     const rateKey = `order:${accountId}`;
     const rl = checkRateLimit(rateKey, 20, 10000, 10000);
@@ -1690,7 +2257,11 @@ export async function buildServer(
     // Subscribe the executable contract before preflight, independently of any spot chart.
     ensureEngineSubscription(instrument.globalId);
     const cleanup=setTimeout(()=>{releaseUnusedEngineSubscriptions().catch(()=>{});},10000);cleanup.unref?.();
-    const quote = await activeProvider.getQuote(instrument.globalId);
+    const liveUserQuote =
+      brokerRuntime && brokerRuntime.feedManager.hasLiveSession(userId)
+        ? brokerRuntime.feedManager.getQuote(userId, instrument.globalId)
+        : null;
+    const quote = liveUserQuote || (await activeProvider.getQuote(instrument.globalId));
     if (!quote) {
       return reply.status(400).send({ error: 'No live quote available for instrument.' });
     }
@@ -1838,7 +2409,12 @@ export async function buildServer(
       : (await activeProvider.getInstruments()).find((i) => i.globalId === body.globalInstrumentId);
 
     const targetId = instrument?.globalId || body.globalInstrumentId;
-    const quote = await activeProvider.getQuote(targetId);
+    if (accountId && req.user?.userId) accountToUserId.set(accountId, req.user.userId);
+    const liveSquareOffQuote =
+      brokerRuntime && req.user?.userId && brokerRuntime.feedManager.hasLiveSession(req.user.userId)
+        ? brokerRuntime.feedManager.getQuote(req.user.userId, targetId)
+        : null;
+    const quote = liveSquareOffQuote || (await activeProvider.getQuote(targetId));
     if (!quote) {
       return reply.status(400).send({ error: 'No quote available to square off position.' });
     }
@@ -2256,10 +2832,15 @@ export async function buildServer(
       const {from,to}=historyBounds(req.query);
       const limit=40;
       const offset=Math.max(0,Math.min(1000000,Math.floor(Number(req.query.offset)||0)));
-      const status=['EXECUTED','PENDING','CANCELLED','REJECTED','TRIGGERED'].includes(req.query.status)?req.query.status:null;
+      const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
       const params:any[]=[req.user.accountId,from,to];
-      const filter=status?' AND status=$4':'';
-      if(status)params.push(status);
+      let filter = '';
+      if (rawStatus === 'CANCELLED_REJECTED' || rawStatus === 'CANCELLED,REJECTED') {
+        filter = " AND status IN ('CANCELLED', 'REJECTED')";
+      } else if (['EXECUTED','PENDING','CANCELLED','REJECTED','TRIGGERED'].includes(rawStatus)) {
+        params.push(rawStatus);
+        filter = ` AND status=$${params.length}`;
+      }
       const count=await db.query('SELECT COUNT(*) as count FROM orders WHERE account_id=$1 AND created_at >= $2 AND created_at < $3'+filter,params);
       const queryParams = [...params, limit, offset];
       const rows = await db.query(
@@ -2267,7 +2848,29 @@ export async function buildServer(
         queryParams
       );
       const statuses=await db.query('SELECT status,COUNT(*) as count FROM orders WHERE account_id=$1 AND created_at >= $2 AND created_at < $3 GROUP BY status',[req.user.accountId,from,to]);
-      return {counts:Object.fromEntries(statuses.rows.map(r=>[r.status,Number(r.count)])),orders:rows.rows.map((o:any)=>({id:o.id,globalInstrumentId:o.global_instrument_id,side:o.side,quantity:o.quantity,orderType:o.order_type,status:o.status,filledQuantity:o.status==='EXECUTED'?o.quantity:0,pendingQuantity:['PENDING','TRIGGERED'].includes(o.status)?o.quantity:0,createdAt:Number(o.created_at),updatedAt:Number(o.updated_at),executedAt:o.executed_at?Number(o.executed_at):null,rejectionReason:o.rejection_reason})),nextOffset:offset+limit<Number(count.rows[0].count)?offset+limit:null,partialFillsSupported:false};
+      return {
+        counts: Object.fromEntries(statuses.rows.map(r=>[r.status,Number(r.count)])),
+        orders: rows.rows.map((o:any)=>({
+          id: o.id,
+          globalInstrumentId: o.global_instrument_id,
+          side: o.side,
+          quantity: o.quantity,
+          orderType: o.order_type,
+          price: o.requested_price !== null && o.requested_price !== undefined ? Number(o.requested_price) : null,
+          triggerPrice: o.trigger_price !== null && o.trigger_price !== undefined ? Number(o.trigger_price) : null,
+          executedPrice: o.executed_price !== null && o.executed_price !== undefined ? Number(o.executed_price) : null,
+          status: o.status,
+          filledQuantity: o.status==='EXECUTED'?o.quantity:0,
+          pendingQuantity: ['PENDING','TRIGGERED'].includes(o.status)?o.quantity:0,
+          createdAt: Number(o.created_at),
+          updatedAt: Number(o.updated_at),
+          executedAt: o.executed_at?Number(o.executed_at):null,
+          rejectionReason: o.rejection_reason,
+          estimatedChargesPaise: o.estimated_charges_paise ? Number(o.estimated_charges_paise) : 0,
+        })),
+        nextOffset: offset+limit<Number(count.rows[0].count)?offset+limit:null,
+        partialFillsSupported: false
+      };
     }catch(e:any){return reply.status(400).send({error:e.message});}
   });
   app.get('/api/v1/history/orders/:id', {preHandler:[(app as any).authenticate]}, async (req:any,reply) => {
@@ -2564,12 +3167,43 @@ export async function buildServer(
         confirmEmail: body.confirmEmail,
         confirmPhrase: body.confirmPhrase,
       });
+      // Broker credentials must be withdrawn BEFORE the rows are deleted: the row is the only
+      // handle we have on the user's access token, so revoking afterwards would be impossible.
+      // Both steps are best-effort; a broker outage must not block a legally-required deletion.
+      if (brokerRuntime) {
+        await brokerRuntime.feedManager.closeSession(userId, 'CLOSED').catch(() => {
+          /* in-memory only */
+        });
+        try {
+          const active = await brokerRuntime.repository.revokeAllForUser(userId);
+          for (const row of active) {
+            try {
+              const token = brokerRuntime.vault.decrypt({
+                ciphertextB64: row.encryptedAccessToken,
+                ivB64: row.iv,
+                authTagB64: row.authTag,
+                keyVersion: row.keyVersion,
+              });
+              const provider = brokerRuntime.providers.get(row.broker);
+              if (provider) await provider.revoke(token).catch(() => false);
+            } catch {
+              // Undecryptable or already-invalid token: nothing to revoke at the broker.
+            }
+          }
+        } catch {
+          // Continue with deletion regardless.
+        }
+      }
+
       const result = await repo.deleteUserAndAssociatedData(
         userId,
         'IN_APP_SELF_SERVICE',
         'In-app ownership-verified user account deletion'
       );
       simEngine.purgeAccountState(result.deletedAccountIds);
+      if (brokerRuntime) {
+        await brokerRuntime.repository.deleteAllForUser(userId).catch(() => 0);
+      }
       await disconnectDeletedUserWebSockets(userId);
       resetRateLimit(rateKey);
       return {
@@ -2647,8 +3281,22 @@ export async function buildServer(
     }
   });
 
-  // 15. WebSocket Real-time Channel (with token-based client ownership & entitlement gating)
-  app.get('/ws', { websocket: true }, (connection: any) => {
+  // 15. WebSocket Real-time Channel (with token-based client ownership, origin & entitlement gating)
+  app.get(
+    '/ws',
+    {
+      websocket: true,
+      preValidation: async (req: any, reply: any) => {
+        const origin = typeof req.headers?.origin === 'string' ? req.headers.origin : undefined;
+        if (!isAllowedRequestOrigin(origin, effectiveCorsNodeEnv, process.env.CORS_ORIGIN)) {
+          return reply.status(403).send({
+            error: 'Origin not allowed for WebSocket connection.',
+            code: 'ERR_ORIGIN_NOT_ALLOWED',
+          });
+        }
+      },
+    },
+    (connection: any) => {
     const ws = (connection.socket || connection) as WebSocket;
     const clientState: {
       ws: WebSocket;
@@ -2825,6 +3473,17 @@ export async function buildServer(
             ensureEngineSubscription(canonicalId);
             if(Array.isArray(msg.prioritySymbols)&&msg.prioritySymbols.includes(s))(activeProvider as any).prioritize?.(canonicalId);
 
+            if (clientState.userId && brokerRuntime?.feedManager.hasLiveSession(clientState.userId)) {
+              brokerRuntime.feedManager.subscribe(clientState.userId, [canonicalId]).catch(() => {});
+              const userSnap = brokerRuntime.feedManager.getQuote(clientState.userId, canonicalId);
+              if (userSnap && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'QUOTE_TICK', data: userSnap, isSnapshot: true, dataSource: 'LIVE_BROKER' }));
+                wsTicksEmitted += 1;
+                lastWsEmitTime = Date.now();
+              }
+              continue;
+            }
+
             // Immediately emit initial quote snapshot + forming candle snapshot so active charts & watchlists reconcile after reconnect
             const cachedForming = formingTracker.snapshot(canonicalId);
             if (cachedForming && ws.readyState === WebSocket.OPEN) {
@@ -2853,11 +3512,20 @@ export async function buildServer(
             ws.send(JSON.stringify({ type: 'SUBSCRIBED', symbols: Array.from(clientState.subscriptions) }));
           }
         } else if (actionType === 'UNSUBSCRIBE' && Array.isArray(msg.symbols)) {
+          const unsubCanonical: string[] = [];
           for (const s of msg.symbols) {
             if (!s || typeof s !== 'string') continue;
             clientState.subscriptions.delete(s);
             const inst = activeProvider.getInstrumentById ? await activeProvider.getInstrumentById(s) : undefined;
-            if (inst) clientState.subscriptions.delete(inst.globalId);
+            if (inst) {
+              clientState.subscriptions.delete(inst.globalId);
+              unsubCanonical.push(inst.globalId);
+            } else {
+              unsubCanonical.push(s);
+            }
+          }
+          if (clientState.userId && brokerRuntime?.feedManager.hasLiveSession(clientState.userId) && unsubCanonical.length > 0) {
+            brokerRuntime.feedManager.unsubscribe(clientState.userId, unsubCanonical).catch(() => {});
           }
           await releaseUnusedEngineSubscriptions();
         }
@@ -2902,7 +3570,7 @@ export async function buildServer(
     });
   });
 
-  return { app, provider: activeProvider, accountEngine, simEngine, repo, db, billingService };
+  return { app, provider: activeProvider, accountEngine, simEngine, repo, db, billingService, brokerRuntime };
 }
 
 // Start standalone server if invoked directly

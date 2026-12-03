@@ -36,8 +36,9 @@ test('Priority 1: Unresolved access never locks charts or opens upgrade modal; o
   };
 
   const c = extractContext(
-    ['hasFullFeatureAccess', 'isProUser', 'isInstrumentRestrictedForFree', 'showSubscriptionUpgradePrompt', 'applyAccessPolicy'],
+    ['freeTierMatrixEnforced', 'hasFullFeatureAccess', 'isProUser', 'isInstrumentRestrictedForFree', 'showSubscriptionUpgradePrompt', 'applyAccessPolicy'],
     {
+      SUBSCRIPTIONS_ENABLED: false,
       state,
       window: {
         TzFreeAccess: { isFreeTierAllowedInstrument: () => false },

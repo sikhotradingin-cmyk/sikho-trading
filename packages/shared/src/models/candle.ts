@@ -31,7 +31,11 @@ export interface QuoteSnapshot {
   timestampSource?: 'UPSTOX_WS_CURRENT_TS' | 'UPSTOX_REST_TIMESTAMP' | 'LAST_TRADE_FALLBACK';
   isTradeEvent?: boolean; // false for depth-only/feed refresh; never fabricate candle motion
   isSnapshot?: boolean;
-  source: 'DEMO' | 'SMARTAPI' | 'UPSTOX';
+  /**
+   * Origin of the tick. FYERS is only produced by a user's own broker connection
+   * (BROKER_CONNECT_ENABLED) and is never served from a shared/global feed.
+   */
+  source: 'DEMO' | 'SMARTAPI' | 'UPSTOX' | 'FYERS';
   isSimulated: boolean;
 }
 

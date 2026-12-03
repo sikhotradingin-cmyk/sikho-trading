@@ -16,3 +16,4 @@ export * from './analytics/performance-analytics.js';
 export * from './analytics/risk-sizer.js';
 export * from './analytics/discipline-guard.js';
 export * from './commodities/contract-spec.js';
+export * from './finance/charges-calculator.js';

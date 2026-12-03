@@ -50,6 +50,7 @@ export function verifySecretPBKDF2(secret: string, storedHash?: string | null): 
 
 export class PostgresRepository {
   public onMutation?: (accountId: string) => void;
+  public dataSourceResolver?: (accountId: string) => 'PRACTICE' | 'LIVE_BROKER';
   constructor(private db: IDatabase) {}
 
 
@@ -538,6 +539,39 @@ export class PostgresRepository {
           ]
         );
       }
+
+      // Update user_lifetime_stats rollup for sub-5ms profile lookups under high scale
+      try {
+        const userRes = await client.query('SELECT user_id FROM virtual_accounts WHERE id = $1', [accountId]);
+        if (userRes.rows.length > 0) {
+          const userId = userRes.rows[0].user_id;
+          const isWin = realizedPnlPaise > 0n;
+          const isLoss = realizedPnlPaise < 0n;
+          await client.query(
+            `INSERT INTO user_lifetime_stats (
+              user_id, total_completed_trades, winning_trades, losing_trades,
+              lifetime_gross_pnl, lifetime_charges_paid, lifetime_net_pnl, updated_at
+            ) VALUES ($1, 1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (user_id) DO UPDATE SET
+              total_completed_trades = user_lifetime_stats.total_completed_trades + 1,
+              winning_trades = user_lifetime_stats.winning_trades + $2,
+              losing_trades = user_lifetime_stats.losing_trades + $3,
+              lifetime_gross_pnl = user_lifetime_stats.lifetime_gross_pnl + $4,
+              lifetime_charges_paid = user_lifetime_stats.lifetime_charges_paid + $5,
+              lifetime_net_pnl = user_lifetime_stats.lifetime_net_pnl + $6,
+              updated_at = $7`,
+            [
+              userId,
+              isWin ? 1 : 0,
+              isLoss ? 1 : 0,
+              realizedPnlPaise.toString(),
+              chargesPaise.toString(),
+              (realizedPnlPaise - chargesPaise).toString(),
+              now,
+            ]
+          );
+        }
+      } catch {}
     });
   }
 
@@ -787,11 +821,16 @@ export class PostgresRepository {
   }
 
   public async saveOrder(order: SimulatedOrder): Promise<void> {
+    const dataSource: 'PRACTICE' | 'LIVE_BROKER' =
+      (order as any).dataSource === 'LIVE_BROKER' || this.dataSourceResolver?.(order.accountId) === 'LIVE_BROKER'
+        ? 'LIVE_BROKER'
+        : 'PRACTICE';
+    (order as any).dataSource = dataSource;
     await this.db.transaction(async client=>{
     await client.query(
       `INSERT INTO orders 
-       (id, account_id, global_instrument_id, side, order_type, product_type, quantity, requested_price, trigger_price, executed_price, status, idempotency_key, rejection_reason, oco_companion_order_id, position_id, estimated_charges_paise, executed_at, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+       (id, account_id, global_instrument_id, side, order_type, product_type, quantity, requested_price, trigger_price, executed_price, status, idempotency_key, rejection_reason, oco_companion_order_id, position_id, estimated_charges_paise, executed_at, created_at, updated_at, data_source)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
       [
         order.id,
         order.accountId,
@@ -812,6 +851,7 @@ export class PostgresRepository {
         order.executedAt ?? null,
         order.createdAt,
         order.updatedAt,
+        dataSource,
       ]
     );
     await recordExecutionHistory(client,order,(order as any).historySnapshot);
@@ -851,12 +891,16 @@ export class PostgresRepository {
     );
     const version = position.protectionVersion ?? (existing.rows[0]?.protection_version ? Number(existing.rows[0].protection_version) : 1);
     position.protectionVersion = version;
+    const dataSource: 'PRACTICE' | 'LIVE_BROKER' =
+      (position as any).dataSource === 'LIVE_BROKER' || this.dataSourceResolver?.(position.accountId) === 'LIVE_BROKER'
+        ? 'LIVE_BROKER'
+        : 'PRACTICE';
 
     if (existing.rows.length === 0) {
       await this.db.query(
         `INSERT INTO positions 
-         (id, account_id, global_instrument_id, product_type, quantity, average_entry_price, realized_pnl_paise, stop_loss_price, target_price, stop_order_id, target_order_id, protection_version, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+         (id, account_id, global_instrument_id, product_type, quantity, average_entry_price, realized_pnl_paise, stop_loss_price, target_price, stop_order_id, target_order_id, protection_version, created_at, updated_at, data_source)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
         [
           position.id,
           position.accountId,
@@ -872,13 +916,14 @@ export class PostgresRepository {
           version,
           position.createdAt,
           position.updatedAt,
+          dataSource,
         ]
       );
     } else {
       await this.db.query(
         `UPDATE positions 
-         SET product_type = $1, quantity = $2, average_entry_price = $3, realized_pnl_paise = $4, stop_loss_price = $5, target_price = $6, stop_order_id = $7, target_order_id = $8, protection_version = $9, updated_at = $10
-         WHERE account_id = $11 AND global_instrument_id = $12`,
+         SET product_type = $1, quantity = $2, average_entry_price = $3, realized_pnl_paise = $4, stop_loss_price = $5, target_price = $6, stop_order_id = $7, target_order_id = $8, protection_version = $9, updated_at = $10, data_source = $11
+         WHERE account_id = $12 AND global_instrument_id = $13`,
         [
           position.productType || 'INTRADAY',
           position.quantity,
@@ -890,6 +935,7 @@ export class PostgresRepository {
           position.targetOrderId ?? null,
           version,
           position.updatedAt,
+          dataSource,
           position.accountId,
           position.globalInstrumentId,
         ]
@@ -1259,6 +1305,9 @@ export class PostgresRepository {
       await tx.query('DELETE FROM complimentary_grants WHERE user_id = $1', [userId]);
       await tx.query('DELETE FROM subscriptions WHERE user_id = $1', [userId]);
       await tx.query('DELETE FROM entitlement_audit_log WHERE user_id = $1', [userId]);
+      await tx.query('DELETE FROM referral_clicks WHERE user_id = $1', [userId]);
+      await tx.query('DELETE FROM broker_oauth_states WHERE user_id = $1', [userId]);
+      await tx.query('DELETE FROM broker_connections WHERE user_id = $1', [userId]);
       await tx.query('DELETE FROM users WHERE id = $1', [userId]);
 
       const deletedAt = Date.now();

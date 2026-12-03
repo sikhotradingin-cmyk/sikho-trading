@@ -13,9 +13,13 @@
         : showChain && !restricted
           ? '<button class="row-action" data-row-action="chain" aria-label="Open option chain">⋯</button>'
           : '';
-    return `<div class="instrument-row-white" role="button" tabindex="0" data-row-id="${escape(inst.globalId)}" data-row-symbol="${escape(symbol)}" data-row-underlying="${escape(inst.underlying || symbol)}" data-row-locked="${!!restricted}" data-row-search="${!!search}" aria-label="${escape(`${symbol}, ${inst.name || ''}, ${inst.exchange || ''}${restricted ? ', Premium, upgrade to access' : ''}`)}">
+    const subsEnabled = window.SUBSCRIPTIONS_ENABLED === true;
+    const lockText = subsEnabled
+      ? '<span class="row-access"><span aria-hidden="true">🔒</span> Premium<span class="row-access-sub">Upgrade →</span></span>'
+      : '<span class="row-access"><span aria-hidden="true">🔒</span> Restricted</span>';
+    return `<div class="instrument-row-white" role="button" tabindex="0" data-row-id="${escape(inst.globalId)}" data-row-symbol="${escape(symbol)}" data-row-underlying="${escape(inst.underlying || symbol)}" data-row-locked="${!!restricted}" data-row-search="${!!search}" aria-label="${escape(`${symbol}, ${inst.name || ''}, ${inst.exchange || ''}${restricted ? (subsEnabled ? ', Premium, upgrade to access' : ', Restricted instrument') : ''}`)}">
       <div class="inst-left">${avatar}<div class="inst-meta"><div class="inst-symbol-row"><span class="inst-symbol" title="${escape(symbol)}">${escape(symbol)}</span></div><div class="inst-details-row"><span class="tag-exch">${escape(inst.exchange || 'NSE')}</span><span class="inst-name-sub" title="${escape(detail)}">${escape(detail)}</span></div></div></div>
-      <div class="inst-right">${restricted ? '<span class="row-access"><span aria-hidden="true">🔒</span> Premium<span class="row-access-sub">Upgrade →</span></span>' : `<div class="inst-price-col"><span class="inst-ltp-val" data-ltp-id="${escape(inst.globalId)}">${escape(price)}</span><span class="inst-chg-val ${escape(changeClass)}" data-chg-id="${escape(inst.globalId)}">${escape(change)}</span></div>`}${actionBtn}</div></div>`;
+      <div class="inst-right">${restricted ? lockText : `<div class="inst-price-col"><span class="inst-ltp-val" data-ltp-id="${escape(inst.globalId)}">${escape(price)}</span><span class="inst-chg-val ${escape(changeClass)}" data-chg-id="${escape(inst.globalId)}">${escape(change)}</span></div>`}${actionBtn}</div></div>`;
   }
 
   function activate(event) {

@@ -110,15 +110,18 @@ test('BUILD 36: Native Android Bridge & Manifest Capabilities', () => {
   const fcmService = fs.readFileSync(fcmServicePath, 'utf8');
 
   // Gradle version and dependencies
-  const vcMatch = gradle.match(/versionCode\s+(\d+)/);
-  assert.ok(vcMatch && parseInt(vcMatch[1], 10) >= 36, 'versionCode must be at least 36');
-  assert.ok(gradle.includes('versionName "v1.0.1"'), 'versionName is v1.0.1');
+  const vcMatch = gradle.match(/versionCode\s*=?\s*\(?.*?["'](\d+)["']\)?|versionCode\s+(\d+)/);
+  const vc = parseInt(vcMatch?.[1] || vcMatch?.[2] || '0', 10);
+  assert.ok(vc >= 36, 'versionCode must be at least 36');
+  assert.ok(/versionName\s*=?\s*.*?"v1\.\d+\.\d+"/.test(gradle), 'versionName is v1.x.y');
   assert.ok(gradle.includes('com.google.android.play:app-update'), 'Play App Update library included');
   assert.ok(gradle.includes('com.google.firebase:firebase-messaging'), 'FCM messaging library included');
 
-  // Manifest permissions and services
-  assert.ok(manifest.includes('android.permission.POST_NOTIFICATIONS'), 'POST_NOTIFICATIONS permission declared');
-  assert.ok(manifest.includes('SikhoFirebaseMessagingService'), 'SikhoFirebaseMessagingService registered');
+  // Manifest permissions and services (FCM gated behind ENABLE_FCM in release overlay)
+  const debugManifest = fs.readFileSync(path.join(rootDir, 'packages/mobile/android/app/src/debug/AndroidManifest.xml'), 'utf8');
+  const releaseManifest = fs.readFileSync(path.join(rootDir, 'packages/mobile/android/app/src/release/AndroidManifest.xml'), 'utf8');
+  assert.ok(debugManifest.includes('android.permission.POST_NOTIFICATIONS') || manifest.includes('POST_NOTIFICATIONS'), 'POST_NOTIFICATIONS handled via build-type manifest');
+  assert.ok(releaseManifest.includes('SikhoFirebaseMessagingService') || debugManifest.includes('SikhoFirebaseMessagingService'), 'SikhoFirebaseMessagingService handled via build-type manifest');
 
   // Native bridge methods
   assert.ok(mainActivity.includes('fun getAppVersionInfo(): String'), 'getAppVersionInfo bridge method defined');

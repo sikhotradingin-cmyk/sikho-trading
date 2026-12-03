@@ -21,17 +21,18 @@ export async function recordExecutionHistory(db: IDatabaseClient, order: any, sn
   const openingQty = order.quantity - closeQty;
   const exitCharges = charges * BigInt(closeQty) / BigInt(order.quantity);
   const entryAllocated = closeQty ? BigInt(basis.charges) * BigInt(closeQty) / BigInt(Math.abs(prev)) : 0n;
+  const dataSource = order.dataSource === 'LIVE_BROKER' ? 'LIVE_BROKER' : 'PRACTICE';
   if (closeQty) {
     const totalCharges = basis.known ? entryAllocated + exitCharges : null;
     const payload = { id: order.id, globalInstrumentId: order.globalInstrumentId, instrument: snapshot.instrument,
       side: prev > 0 ? 'LONG' : 'SHORT', quantity: closeQty, entryPrice: snapshot.averageEntryPrice,
       exitPrice: order.executedPrice, entryTimestamp: basis.entryAt, exitTimestamp: order.executedAt,
-      entryOrderIds: basis.orders, exitOrderId: order.id, sessionId,
+      entryOrderIds: basis.orders, exitOrderId: order.id, sessionId, dataSource,
       grossPaise: String(snapshot.realizedPnlPaise), chargesPaise: totalCharges?.toString() ?? null,
       netPaise: totalCharges === null ? null : (BigInt(snapshot.realizedPnlPaise) - totalCharges).toString(),
       coverage: basis.known ? 'COMPLETE' : 'ENTRY_COST_UNAVAILABLE', method: 'WEIGHTED_AVERAGE_CLOSING_EXECUTION' };
-    await db.query('INSERT INTO trade_closures (id,account_id,instrument_id,session_id,exited_at,gross_paise,charges_paise,payload_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
-      [order.id,order.accountId,order.globalInstrumentId,sessionId,order.executedAt,payload.grossPaise,payload.chargesPaise,JSON.stringify(payload)]);
+    await db.query('INSERT INTO trade_closures (id,account_id,instrument_id,session_id,exited_at,gross_paise,charges_paise,data_source,payload_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+      [order.id,order.accountId,order.globalInstrumentId,sessionId,order.executedAt,payload.grossPaise,payload.chargesPaise,dataSource,JSON.stringify(payload)]);
   }
   if (!prev || Math.sign(prev) !== Math.sign(snapshot.quantity)) {
     basis = {quantity:snapshot.quantity, charges:(charges-exitCharges).toString(),known:true,entryAt:order.executedAt,orders:openingQty ? [order.id] : []};
@@ -41,7 +42,7 @@ export async function recordExecutionHistory(db: IDatabaseClient, order: any, sn
   }
   await db.query('INSERT INTO position_history_basis (id,account_id,payload_json) VALUES ($1,$2,$3) ON CONFLICT (id) DO UPDATE SET payload_json=$3', [key,order.accountId,JSON.stringify(basis)]);
   await db.query('INSERT INTO execution_history (order_id,account_id,instrument_id,session_id,executed_at,payload_json) VALUES ($1,$2,$3,$4,$5,$6)',
-    [order.id,order.accountId,order.globalInstrumentId,sessionId,order.executedAt,JSON.stringify({orderId:order.id,quantity:order.quantity,price:order.executedPrice,side:order.side,chargesPaise:charges.toString(),instrument:snapshot.instrument})]);
+    [order.id,order.accountId,order.globalInstrumentId,sessionId,order.executedAt,JSON.stringify({orderId:order.id,quantity:order.quantity,price:order.executedPrice,side:order.side,chargesPaise:charges.toString(),instrument:snapshot.instrument,dataSource})]);
 }
 
 export function historyBounds(q: any, now = Date.now()) {

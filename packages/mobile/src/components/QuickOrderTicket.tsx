@@ -8,7 +8,14 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { InstrumentMetadata, Money, OrderSide, OrderType } from '@trading/shared';
+import {
+  InstrumentMetadata,
+  Money,
+  OrderSide,
+  OrderType,
+  calculateLegCharges,
+  detectSegmentAndExchange,
+} from '@trading/shared';
 import { useTradingStore } from '../store/tradingStore.js';
 
 interface Props {
@@ -32,6 +39,20 @@ export const QuickOrderTicket: React.FC<Props> = ({ instrument }) => {
   const contractValue = currentPrice * quantity;
   const marginRate = instrument.instrumentType === 'FUTIDX' ? 0.12 : 0.20;
   const requiredMargin = contractValue * marginRate;
+
+  const detected = detectSegmentAndExchange({
+    symbol: instrument.symbol,
+    globalInstrumentId: instrument.globalId,
+    instrumentType: instrument.instrumentType,
+    exchange: instrument.exchange,
+  });
+  const chargesBreakdown = calculateLegCharges({
+    segment: detected.segment,
+    side,
+    price: currentPrice,
+    quantity,
+    exchange: detected.exchange,
+  });
 
   const handlePlaceOrder = async () => {
     if (!instrument.isTradable) {
@@ -152,10 +173,13 @@ export const QuickOrderTicket: React.FC<Props> = ({ instrument }) => {
         </View>
       )}
 
-      {/* Margin Info */}
+      {/* Margin & Charges Info */}
       <View style={styles.marginRow}>
         <Text style={styles.marginText}>
           Req. Margin: {Money.formatINR(Money.fromRupees(requiredMargin))}
+        </Text>
+        <Text style={styles.marginText}>
+          Est. Charges: {Money.formatINR(Money.fromRupees(chargesBreakdown.totalCharges))}
         </Text>
         <Text style={styles.marginText}>
           Avail: {Money.formatINR(account ? BigInt(account.availableBalancePaise) : 0n)}

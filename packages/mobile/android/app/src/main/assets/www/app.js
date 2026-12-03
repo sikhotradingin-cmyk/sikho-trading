@@ -30,6 +30,8 @@
   } catch {}
 
   let API_BASE = (isDevPickerEnabled ? localStorage.getItem('tz_api_base') : null) || DEFAULT_HOST;
+  const SUBSCRIPTIONS_ENABLED = false;
+  window.SUBSCRIPTIONS_ENABLED = SUBSCRIPTIONS_ENABLED;
 
   const state = {
     authMode: 'login', // 'login' | 'register' | 'recover'
@@ -57,6 +59,16 @@
     positionsData: { positions: [], holdings: [], activePositions: [], closedPositions: [] },
     orders: [],
     feedHealth: null,
+    appConfig: {
+      brokerConnectEnabled: true,
+      brokers: [],
+      referral: [],
+      rewardedAdsEnabled: false,
+      dataMode: 'PRACTICE',
+      connectedBroker: null,
+    },
+    dataMode: 'PRACTICE',
+    connectedBroker: null,
     searchSegment: '',
     wsConnected: false,
     lastAnyTickReceiveMs: 0,
@@ -124,32 +136,102 @@
     activeChartAdapter = adp;
     if (typeof window !== 'undefined') window.activeChartAdapter = adp;
   }
+
+  /**
+   * Context the TradingView datafeed reads on every request.
+   *
+   * A bridge object rather than direct globals so the datafeed module stays dependency-free and
+   * unit-testable, and so the data-mode switch has exactly one place to notify.
+   */
+  const SikhoBridge = {
+    getApiBaseUrl() {
+      return API_BASE;
+    },
+    getToken() {
+      return state.token || '';
+    },
+    getDataMode() {
+      return state.dataMode || 'PRACTICE';
+    },
+    /**
+     * Called by the datafeed when the broker session dies mid-flight. Dropping to PRACTICE is the
+     * only honest option: showing the last live price as if it were still streaming would be
+     * indistinguishable from a working connection.
+     */
+    onBrokerExpired(detail) {
+      if (state.dataMode !== 'LIVE_BROKER') return;
+      // Reuse the existing expiry flow so the banner, chip and chart all agree.
+      Promise.resolve()
+        .then(() => handleBrokerExpiredEvent(detail || {}))
+        .catch(() => {});
+    },
+    onDatafeedEvent() {
+      /* diagnostics hook; intentionally silent in production */
+    },
+  };
+  if (typeof window !== 'undefined') window.SikhoBridge = SikhoBridge;
+
+  /**
+   * Flushes every cache the chart datafeed holds and tells the chart to refetch.
+   *
+   * Called on a data-mode switch and when the broker session expires. Without this, PRACTICE
+   * prices would remain on screen after switching to LIVE, which is the exact leak the isolation
+   * contract forbids.
+   */
+  function resetChartDatafeed(reason) {
+    const adp = getActiveChartAdapter();
+    if (!adp || !adp.datafeed || typeof adp.datafeed.reset !== 'function') return;
+    adp.datafeed.reset(reason);
+    // The chart's cached bars belong to the previous mode, so force a reload.
+    try {
+      if (typeof adp.chart !== 'undefined' && adp.chart && typeof adp.chart.resetData === 'function') {
+        adp.chart.resetData();
+      } else if (adp.widget && typeof adp.widget.activeChart === 'function') {
+        const chart = adp.widget.activeChart();
+        if (chart && typeof chart.resetData === 'function') chart.resetData();
+      }
+    } catch (_) {}
+    state.candles = [];
+    state.chartDataKey = null;
+  }
+  /** Injects a classic script and settles on load/error. Never rejects. */
+  function loadScript(src) {
+    return new Promise((resolve) => {
+      const el = document.createElement('script');
+      el.src = src;
+      el.async = false; // TradingView requires its loader to execute in order
+      el.onload = () => resolve(true);
+      el.onerror = () => resolve(false);
+      document.head.appendChild(el);
+    });
+  }
+
+  /**
+   * Ensures TradingView Advanced Charts (`charting_library`) and its datafeed/adapter are loaded.
+   */
   function ensureChartLibrary() {
-    if (window.klinecharts || window.LightweightCharts) return Promise.resolve();
-    if (!chartLibraryPromise) {
-      chartLibraryPromise = new Promise((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = 'klinecharts.min.js';
-        script.onload = () => {
-          const adapterScript = document.createElement('script');
-          adapterScript.src = 'chart-adapter.js';
-          adapterScript.onload = resolve;
-          adapterScript.onerror = resolve;
-          document.head.appendChild(adapterScript);
-        };
-        script.onerror = () => {
-          const lwScript = document.createElement('script');
-          lwScript.src = 'lightweight-charts.standalone.production.js';
-          lwScript.onload = resolve;
-          lwScript.onerror = () => {
-            chartLibraryPromise = null;
-            reject(Error('Chart engine unavailable. Reopen the chart to retry.'));
-          };
-          document.head.appendChild(lwScript);
-        };
-        document.head.appendChild(script);
-      });
-    }
+    if (chartLibraryPromise) return chartLibraryPromise;
+
+    chartLibraryPromise = (async () => {
+      if (!(window.TradingView && typeof window.TradingView.widget === 'function')) {
+        await loadScript('charting_library/charting_library.js');
+      }
+      if (!(window.TradingView && typeof window.TradingView.widget === 'function')) {
+        chartLibraryPromise = null;
+        throw Error('TradingView Charting Library unavailable. Reopen the chart to retry.');
+      }
+      if (!window.SikhoTvDatafeed) {
+        await loadScript('chart-tv-datafeed.js');
+      }
+      if (!window.TradingViewChartAdapter) {
+        await loadScript('chart-tv.js');
+      }
+      if (!window.SikhoChartAdapter) {
+        await loadScript('chart-adapter.js');
+      }
+      return 'chartinglibrary';
+    })();
+
     return chartLibraryPromise;
   }
   let tvChart = null;
@@ -578,8 +660,21 @@
     );
   }
 
+  /**
+   * Whether the FREE-tier instrument matrix should be enforced at all.
+   *
+   * While the subscription programme is switched off (SUBSCRIPTIONS_ENABLED === false) there is no
+   * upgrade path the user could take, so showing "LOCKED"/"PRO ONLY" rows would be a dead end. In
+   * that configuration every instrument is freely practiceable, which is also what
+   * docs/free-launch.md describes for launch.
+   */
+  function freeTierMatrixEnforced() {
+    return typeof SUBSCRIPTIONS_ENABLED !== 'undefined' && SUBSCRIPTIONS_ENABLED === true;
+  }
+
   function isGlobalIdRestrictedForFree(globalId) {
     if (!globalId || hasFullFeatureAccess()) return false;
+    if (!freeTierMatrixEnforced()) return false; // practice/launch mode: nothing is locked
     // Never falsely show Pro lock while server access policy is still loading or transiently retrying
     if (!state.accessResolved) return false;
     const access = window.TzFreeAccess;
@@ -590,6 +685,7 @@
   function isInstrumentRestrictedForFree(inst) {
     if (!inst) return false;
     if (hasFullFeatureAccess()) return false;
+    if (!freeTierMatrixEnforced()) return false; // practice/launch mode: nothing is locked
     // Never falsely show Pro lock while server access policy is still loading or transiently retrying
     if (!state.accessResolved) return false;
     const access = window.TzFreeAccess;
@@ -602,6 +698,13 @@
     if (!state.accessResolved) {
       window.SikhoUX?.notify('Checking account access…');
       pollAccessPolicy();
+      return;
+    }
+    if (typeof SUBSCRIPTIONS_ENABLED !== 'undefined' && !SUBSCRIPTIONS_ENABLED) {
+      showBrandedAlert(
+        'Instrument Unavailable',
+        `${symbol || 'This instrument'} is currently not available for your practice session.`
+      );
       return;
     }
     showBrandedAlert(
@@ -701,7 +804,7 @@
 
     const installedVersionCode = getNativeVersionCode();
     try {
-      const res = await fetch(`${state.apiBaseUrl}/api/v1/app/version-policy`, {
+      const res = await fetch(`${API_BASE}/api/v1/app/version-policy`, {
         headers: { 'x-app-version-code': String(installedVersionCode) },
       });
       if (res.ok) {
@@ -762,7 +865,7 @@
     if (!token) return;
     try {
       const installedVersionCode = getNativeVersionCode();
-      await fetch(`${state.apiBaseUrl}/api/v1/devices/register`, {
+      await fetch(`${API_BASE}/api/v1/devices/register`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1356,7 +1459,10 @@
     }
     apiFetch('/api/v1/feed-health')
       .then((fh) => {
-        if (fh) state.feedHealth = fh;
+        if (fh) {
+          state.feedHealth = fh;
+          updateMarketDataLabels(fh);
+        }
         connectRealtimeWebSocket();
         if (state.chartOpen) updateChartCountdownUI();
       })
@@ -1592,23 +1698,29 @@
     try { prog = JSON.parse(localStorage.getItem(key) || '{}'); } catch {}
     if (prog.dismissed) { slot.innerHTML = ''; return; }
     const hasTrades = (state.orders || []).length > 0;
-    const hasWl = (state.watchlists?.[0]?.instruments || []).length > 0;
-    const s1 = Boolean(prog.chart || hasTrades);
-    const s2 = Boolean(prog.watchlist || hasWl);
-    const s3 = Boolean(prog.trade || hasTrades);
-    const allDone = s1 && s2 && s3;
+    const isLive = state.dataMode === 'LIVE_BROKER';
+    const brokerEnabled = Boolean(state.appConfig?.brokerConnectEnabled);
     const esc = window.SikhoUX?.escape || ((s) => String(s ?? ''));
     const firstName = (state.user.name || 'Trader').split(' ')[0];
-    if (allDone) {
-      slot.innerHTML = `<div class="onboarding-card" role="status"><div class="onboarding-header"><strong>✓ All 3 setup steps complete!</strong><button type="button" class="link-btn" style="font-size:12px;" onclick="window.TZApp.dismissOnboardingCard()">Dismiss</button></div><div class="section-sub-dark">Your Sikho Trading workspace is ready for practice.</div></div>`;
+    if (hasTrades && (isLive || !brokerEnabled)) {
+      slot.innerHTML = '';
       return;
     }
-    const nextAction = !s1
-      ? `<button type="button" class="ux-state-cta" style="margin-top:0;width:100%;" onclick="window.TZApp.openChartByGlobalId('NSE:NIFTY50')">Open NIFTY 50 Chart</button>`
-      : !s2
-        ? `<button type="button" class="ux-state-cta" style="margin-top:0;width:100%;" onclick="window.TZApp.openSearchModal()">Add a Symbol to Watchlist</button>`
-        : `<button type="button" class="ux-state-cta" style="margin-top:0;width:100%;" onclick="window.TZApp.switchMainTab('explore')">Place Your First Paper Trade</button>`;
-    slot.innerHTML = `<div class="onboarding-card"><div class="onboarding-header"><strong>Welcome, ${esc(firstName)}!</strong><button type="button" class="link-btn" style="font-size:12px;" onclick="window.TZApp.dismissOnboardingCard()">Skip for now</button></div><div class="onboarding-steps"><div class="onboarding-step ${s1 ? 'is-done' : ''}"><span>${s1 ? '✓' : '1.'}</span><span>Explore a live chart</span></div><div class="onboarding-step ${s2 ? 'is-done' : ''}"><span>${s2 ? '✓' : '2.'}</span><span>Add a symbol to Watchlist</span></div><div class="onboarding-step ${s3 ? 'is-done' : ''}"><span>${s3 ? '✓' : '3.'}</span><span>Place your first paper trade</span></div></div>${nextAction}</div>`;
+    const primaryBtn = !hasTrades
+      ? `<button type="button" class="ux-state-cta" style="margin-top:0;flex:1;min-height:44px;" onclick="window.TZApp.openChartByGlobalId('NSE:NIFTY 50:99926000')">Practice trade</button>`
+      : `<button type="button" class="ux-state-cta" style="margin-top:0;flex:1;min-height:44px;" onclick="window.TZApp.openChartByGlobalId('NSE:NIFTY 50:99926000')">Open chart</button>`;
+    const brokerBtn = brokerEnabled && !isLive
+      ? `<button type="button" class="tool-action-pill" style="flex:1;min-height:44px;justify-content:center;font-weight:700;" onclick="window.TZApp.openBrokerConnectModal()">Connect broker for live data</button>`
+      : '';
+    slot.innerHTML =
+      `<div class="onboarding-card">` +
+      `<div class="onboarding-header"><strong>Get started · Hi ${esc(firstName)}</strong><button type="button" class="link-btn" style="font-size:12px;min-height:36px;" onclick="window.TZApp.dismissOnboardingCard()">Dismiss</button></div>` +
+      `<div class="onboarding-steps">` +
+      `<div class="onboarding-step ${hasTrades ? 'is-done' : ''}"><span>${hasTrades ? '✓' : '1.'}</span><span>Practice trade with simulated prices &amp; virtual funds</span></div>` +
+      (brokerEnabled ? `<div class="onboarding-step ${isLive ? 'is-done' : ''}"><span>${isLive ? '✓' : '2.'}</span><span>Optional: connect your broker for live data</span></div>` : '') +
+      `</div>` +
+      `<div style="display:flex;gap:8px;flex-wrap:wrap;">${primaryBtn}${brokerBtn}</div>` +
+      `</div>`;
   }
 
   // =========================================================================
@@ -1711,6 +1823,7 @@
     updateAppStatusBanner();
     await Promise.all([
       refreshFeedHealth(),
+      fetchAppConfig(),
       refreshAccountAndPortfolio(),
       loadExploreData(),
       loadWatchlists(),
@@ -1728,20 +1841,809 @@
     document.getElementById('prof-user-email').textContent = state.user.email || '';
   }
 
+  function openExternalLink(url) {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    if (window.TradingzoneNative && typeof window.TradingzoneNative.openExternalUrl === 'function') {
+      window.TradingzoneNative.openExternalUrl(url);
+      return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  /**
+   * Provider wording comes from the authoritative /api/v1/feed-health response, never from a
+   * build-time constant: the backend can fall back to DEMO at runtime, and the label must follow.
+   */
+  function formatMarketDataWording(feedHealth) {
+    if (state.dataMode === 'LIVE_BROKER') {
+      return 'Live data via your broker account • Orders are virtual';
+    }
+    const src = String(feedHealth?.activeProvider?.source || '').toUpperCase();
+    const isSim = Boolean(feedHealth?.activeProvider?.isSimulated || src === 'DEMO');
+    if (isSim) {
+      return 'Practice Mode • Simulated Prices';
+    }
+    if (src === 'UPSTOX') {
+      return '100% Simulated Paper Execution • Live Market Data (Upstox Feed)';
+    }
+    if (src === 'SMARTAPI') {
+      return '100% Simulated Paper Execution • Live Market Data (SmartAPI Feed)';
+    }
+    return '100% Simulated Paper Execution • Educational Practice Account';
+  }
+
+  function updateMarketDataLabels(feedHealth) {
+    const text = formatMarketDataWording(feedHealth);
+    const authLabel = document.getElementById('auth-market-data-label');
+    if (authLabel) authLabel.textContent = text;
+    const profLabel = document.getElementById('prof-market-data-label');
+    if (profLabel) profLabel.textContent = text;
+    const profModeSub = document.getElementById('prof-data-mode-sub');
+    if (profModeSub) profModeSub.textContent = text;
+  }
+
+  // =========================================================================
+  // SERVER-DRIVEN APP CONFIG, DATA MODE, BROKER CONNECT, REFERRALS & REWARDED AD
+  // =========================================================================
+  const REWARDED_AD_STORAGE_KEY = 'sikho_rewarded_ad_state_v1';
+  const MAX_REWARDED_ADS_PER_DAY = 3;
+  const REWARDED_AD_FREE_DURATION_MS = 60 * 60 * 1000;
+  let pendingRewardedAdCallbackId = null;
+
+  function formatBrokerDisplayName(brokerId) {
+    const id = String(brokerId || '').toLowerCase();
+    if (id === 'upstox') return 'Upstox';
+    if (id === 'fyers') return 'FYERS';
+    if (id === 'angelone') return 'Angel One';
+    return id ? id.charAt(0).toUpperCase() + id.slice(1) : 'Broker';
+  }
+
+  function formatDataModeChipText(dataMode, connectedBroker) {
+    if (dataMode === 'LIVE_BROKER') {
+      return `LIVE • ${formatBrokerDisplayName(connectedBroker)} (your account)`;
+    }
+    return 'Practice • Simulated';
+  }
+
+  function formatChartModeChipText(dataMode, connectedBroker) {
+    if (dataMode === 'LIVE_BROKER') {
+      return `Live Market • ${formatBrokerDisplayName(connectedBroker)}`;
+    }
+    return 'Historical / Delayed Data';
+  }
+
+  function getTodayLocalDateKey() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  function readRewardedAdLocalState() {
+    const today = getTodayLocalDateKey();
+    try {
+      const raw = localStorage.getItem(REWARDED_AD_STORAGE_KEY);
+      if (!raw) return { dateKey: today, count: 0, adFreeUntilMs: 0 };
+      const parsed = JSON.parse(raw);
+      const count = parsed.dateKey === today ? Math.max(0, Number(parsed.count || 0)) : 0;
+      const adFreeUntilMs = Math.max(0, Number(parsed.adFreeUntilMs || 0));
+      return { dateKey: today, count, adFreeUntilMs };
+    } catch {
+      return { dateKey: today, count: 0, adFreeUntilMs: 0 };
+    }
+  }
+
+  function saveRewardedAdLocalState(nextState) {
+    try {
+      localStorage.setItem(REWARDED_AD_STORAGE_KEY, JSON.stringify(nextState));
+    } catch {}
+  }
+
+  function syncNativeAdFreeWindow() {
+    const st = readRewardedAdLocalState();
+    if (window.TradingzoneNative && typeof window.TradingzoneNative.setAdFreeUntil === 'function') {
+      try {
+        window.TradingzoneNative.setAdFreeUntil(st.adFreeUntilMs > Date.now() ? st.adFreeUntilMs : 0);
+      } catch {}
+    }
+  }
+
+  function isRewardedAdFeatureVisible() {
+    if (!state.appConfig || state.appConfig.rewardedAdsEnabled !== true) return false;
+    if (!window.TradingzoneNative || typeof window.TradingzoneNative.isRewardedAdConfigured !== 'function') {
+      return false;
+    }
+    try {
+      return Boolean(window.TradingzoneNative.isRewardedAdConfigured());
+    } catch {
+      return false;
+    }
+  }
+
+  function renderRewardedAdUI() {
+    const wrap = document.getElementById('prof-rewarded-ad-wrap');
+    if (!wrap) return;
+    if (!isRewardedAdFeatureVisible()) {
+      wrap.style.display = 'none';
+      return;
+    }
+    wrap.style.display = 'block';
+    const st = readRewardedAdLocalState();
+    const quotaEl = document.getElementById('prof-rewarded-ad-quota');
+    if (quotaEl) quotaEl.textContent = `${st.count}/${MAX_REWARDED_ADS_PER_DAY} today`;
+    const statusEl = document.getElementById('prof-rewarded-ad-status');
+    const btn = document.getElementById('btn-watch-rewarded-ad');
+    const now = Date.now();
+    if (st.adFreeUntilMs > now) {
+      const minsLeft = Math.max(1, Math.ceil((st.adFreeUntilMs - now) / 60000));
+      if (statusEl) statusEl.textContent = `Ad-free pass active (${minsLeft} min remaining).`;
+    } else if (statusEl) {
+      statusEl.textContent = 'Optional: watch a short rewarded ad to pause banner and interstitial ads for 60 minutes.';
+    }
+    if (btn) {
+      btn.disabled = st.count >= MAX_REWARDED_ADS_PER_DAY;
+      btn.textContent = st.count >= MAX_REWARDED_ADS_PER_DAY
+        ? 'Daily limit reached (3/3 today)'
+        : 'Watch ad = 60 min ad-free';
+    }
+  }
+
+  function watchRewardedAdForAdFree() {
+    if (!isRewardedAdFeatureVisible()) return;
+    const st = readRewardedAdLocalState();
+    if (st.count >= MAX_REWARDED_ADS_PER_DAY) {
+      showBrandedAlert('Daily Limit Reached', 'You can unlock up to 3 rewarded ad-free passes per day.');
+      renderRewardedAdUI();
+      return;
+    }
+    if (!window.TradingzoneNative || typeof window.TradingzoneNative.showRewardedAd !== 'function') {
+      showBrandedAlert('Unavailable', 'Rewarded ads are only available in the Android app.');
+      return;
+    }
+    const cbId = `rwd_${Date.now()}`;
+    pendingRewardedAdCallbackId = cbId;
+    try {
+      window.TradingzoneNative.showRewardedAd(cbId);
+    } catch {
+      pendingRewardedAdCallbackId = null;
+      showBrandedAlert('Ad Unavailable', 'Could not load a rewarded ad right now. Please try again later.');
+    }
+  }
+
+  window.onRewardedAdResult = function (callbackId, rewarded, errorMsg) {
+    if (pendingRewardedAdCallbackId && callbackId && callbackId !== pendingRewardedAdCallbackId) return;
+    pendingRewardedAdCallbackId = null;
+    if (rewarded) {
+      const st = readRewardedAdLocalState();
+      const base = Math.max(Date.now(), st.adFreeUntilMs || 0);
+      const next = {
+        dateKey: getTodayLocalDateKey(),
+        count: Math.min(MAX_REWARDED_ADS_PER_DAY, st.count + 1),
+        adFreeUntilMs: base + REWARDED_AD_FREE_DURATION_MS,
+      };
+      saveRewardedAdLocalState(next);
+      syncNativeAdFreeWindow();
+      renderRewardedAdUI();
+      showBrandedAlert('60 Min Ad-Free Unlocked', 'Banner and interstitial ads are paused for 60 minutes.');
+    } else if (errorMsg && errorMsg !== 'DISMISSED_WITHOUT_REWARD') {
+      showBrandedAlert('Ad Not Available', 'Could not show rewarded ad right now. Please try again shortly.');
+    }
+  };
+
+  function renderReferralSections() {
+    const items = Array.isArray(state.appConfig?.referral) ? state.appConfig.referral : [];
+    const profSec = document.getElementById('prof-referral-section');
+    const profList = document.getElementById('prof-referral-list');
+    const modalSec = document.getElementById('broker-connect-referral-section');
+    const modalList = document.getElementById('broker-connect-referral-list');
+
+    if (items.length === 0) {
+      if (profSec) profSec.style.display = 'none';
+      if (modalSec) modalSec.style.display = 'none';
+      return;
+    }
+
+    const buildButtonsHtml = () =>
+      items
+        .map(
+          (item) =>
+            `<button type="button" class="profile-nav-action-btn" onclick="window.TZApp.onReferralLinkClick('${escapeHtml(item.broker)}', '${escapeHtml(item.url)}')">` +
+            `<span>${escapeHtml(item.label)}</span>` +
+            `<span style="font-size:12px;color:var(--text-secondary);">External ↗</span>` +
+            `</button>`
+        )
+        .join('');
+
+    const html = buildButtonsHtml();
+    if (profSec && profList) {
+      profList.innerHTML = html;
+      profSec.style.display = 'block';
+    }
+    if (modalSec && modalList) {
+      modalList.innerHTML = html;
+      modalSec.style.display = 'block';
+    }
+  }
+
+  function onReferralLinkClick(broker, url) {
+    if (broker) {
+      apiFetch('/api/v1/referral/click', {
+        method: 'POST',
+        body: JSON.stringify({ broker }),
+      }).catch(() => {});
+    }
+    openExternalLink(url);
+  }
+
+  function updateChartEngineAboutLabel() {
+    const el = document.getElementById('prof-chart-engine-status');
+    if (el) el.textContent = 'Chart engine: TradingView Advanced Charts';
+  }
+
+  function renderDataModeAndBrokerUI() {
+    const isLive = state.dataMode === 'LIVE_BROKER';
+    const chipText = formatDataModeChipText(state.dataMode, state.connectedBroker);
+    const chipClass = `data-mode-chip ${isLive ? 'live' : 'practice'}`;
+
+    const headerChip = document.getElementById('header-data-mode-chip');
+    if (headerChip) {
+      headerChip.textContent = chipText;
+      headerChip.className = chipClass;
+    }
+    const profChip = document.getElementById('prof-data-mode-chip');
+    if (profChip) {
+      profChip.textContent = chipText;
+      profChip.className = chipClass;
+    }
+    const chartChip = document.getElementById('chart-data-mode-chip');
+    if (chartChip) {
+      chartChip.textContent = formatChartModeChipText(state.dataMode, state.connectedBroker);
+      chartChip.className = chipClass;
+    }
+
+    const headerCta = document.getElementById('header-connect-broker-cta');
+    if (headerCta) {
+      headerCta.style.display = 'inline-flex';
+      headerCta.textContent = isLive ? 'Switch Broker' : 'Live Market';
+    }
+    const chartLiveBtn = document.getElementById('chart-live-market-btn');
+    if (chartLiveBtn) {
+      chartLiveBtn.style.display = 'inline-flex';
+      chartLiveBtn.textContent = isLive ? 'Switch Broker' : 'Live Market';
+    }
+    const profBrokerActions = document.getElementById('prof-broker-actions');
+    const profConnectBtn = document.getElementById('prof-btn-connect-broker');
+    if (profBrokerActions) {
+      profBrokerActions.style.display = 'flex';
+    }
+    if (profConnectBtn) {
+      profConnectBtn.textContent = isLive ? 'Manage Broker Connection' : 'Live Market • Connect Broker';
+    }
+
+    updateMarketDataLabels(state.feedHealth);
+    updateChartEngineAboutLabel();
+    renderReferralSections();
+    renderRewardedAdUI();
+    renderOnboardingCard();
+  }
+
+  async function fetchAppConfig() {
+    try {
+      const cfg = await apiFetch('/api/v1/app-config');
+      if (cfg && typeof cfg === 'object') {
+        state.appConfig = {
+          brokerConnectEnabled: cfg.brokerConnectEnabled !== false,
+          brokerByoKeyEnabled: cfg.brokerByoKeyEnabled !== false,
+          brokerPartnerLoginEnabled: Boolean(cfg.brokerPartnerLoginEnabled),
+          brokers: Array.isArray(cfg.brokers) ? cfg.brokers : [],
+          referral: Array.isArray(cfg.referral) ? cfg.referral : [],
+          rewardedAdsEnabled: Boolean(cfg.rewardedAdsEnabled),
+          chartEngine: 'TV',
+          dataMode: cfg.dataMode === 'LIVE_BROKER' ? 'LIVE_BROKER' : 'PRACTICE',
+          connectedBroker: cfg.connectedBroker || null,
+        };
+        if (typeof window !== 'undefined') {
+          window.__CHART_ENGINE__ = 'chartinglibrary';
+        }
+        state.dataMode = state.appConfig.dataMode;
+        state.connectedBroker = state.appConfig.connectedBroker;
+      }
+    } catch {
+      // Keep safe defaults
+    }
+    renderDataModeAndBrokerUI();
+    return state.appConfig;
+  }
+
+  function onDataModeChipClick() {
+    openBrokerConnectModal();
+  }
+
+  function renderBrokerConnectSheet() {
+    const listEl = document.getElementById('broker-connect-list');
+    const toggleRow = document.getElementById('broker-mode-toggle-row');
+    if (!listEl) return;
+
+    const brokers = Array.isArray(state.appConfig?.brokers) ? state.appConfig.brokers : [];
+    const hasConnected = brokers.some((b) => b.status === 'CONNECTED');
+
+    if (toggleRow) {
+      toggleRow.style.display = hasConnected ? 'flex' : 'none';
+      const btnPractice = document.getElementById('btn-switch-mode-practice');
+      const btnLive = document.getElementById('btn-switch-mode-live');
+      if (btnPractice) btnPractice.classList.toggle('active', state.dataMode === 'PRACTICE');
+      if (btnLive) btnLive.classList.toggle('active', state.dataMode === 'LIVE_BROKER');
+    }
+
+    const orderedIds = ['fyers', 'upstox', 'angelone'];
+    const visibleBrokers = orderedIds
+      .map((id) => {
+        const found = brokers.find((b) => b.id === id);
+        if (found) {
+          return {
+            ...found,
+            name: id === 'fyers' ? 'FYERS' : id === 'upstox' ? 'Upstox' : 'Angel One SmartAPI',
+            enabled: true,
+            byoEnabled: found.byoEnabled !== false,
+            status: found.status === 'CONNECTED' || found.status === 'EXPIRED' ? found.status : 'AVAILABLE',
+          };
+        }
+        return {
+          id,
+          name: id === 'fyers' ? 'FYERS' : id === 'upstox' ? 'Upstox' : 'Angel One SmartAPI',
+          enabled: true,
+          byoEnabled: true,
+          status: 'AVAILABLE',
+        };
+      });
+    if (!state.selectedBrokerChoice) {
+      const firstAvail = visibleBrokers.find((b) => b.enabled) || visibleBrokers[0];
+      state.selectedBrokerChoice = firstAvail?.id || 'upstox';
+    }
+
+    const wizEl = document.getElementById('broker-byo-wizard');
+    if (wizEl && !state.activeByoWizardBroker) {
+      wizEl.style.display = 'none';
+      wizEl.innerHTML = '';
+    }
+    const cardsHtml = visibleBrokers
+      .map((b) => {
+        const selected = state.selectedBrokerChoice === b.id;
+        const borderStyle = selected ? 'border:2px solid var(--accent-teal);background:var(--surface-elevated);' : '';
+        const radioBadge = `<span style="width:18px;height:18px;border-radius:50%;border:2px solid ${selected ? 'var(--accent-teal)' : 'var(--border-subtle)'};display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;">${selected ? '<span style="width:10px;height:10px;border-radius:50%;background:var(--accent-teal);"></span>' : ''}</span>`;
+        if (b.status === 'COMING_SOON' || !b.enabled) {
+          return (
+            `<div class="broker-row-card" style="cursor:pointer;${borderStyle}" onclick="window.TZApp.selectBrokerChoice('${escapeHtml(b.id)}')">` +
+            `<div style="display:flex;align-items:center;gap:10px;">${radioBadge}<div><div class="broker-row-name">${escapeHtml(b.name)}</div><div class="broker-row-sub">${b.id === 'angelone' ? 'Coming soon (SmartAPI)' : 'Coming soon • Read-only live market data'}</div></div></div>` +
+            `<span class="broker-coming-soon-pill">Coming soon</span>` +
+            `</div>`
+          );
+        }
+        if (b.status === 'CONNECTED') {
+          const savedNote = b.hasByoApp && b.clientIdMasked ? ` • Key ${escapeHtml(b.clientIdMasked)}` : '';
+          return (
+            `<div class="broker-row-card" style="cursor:pointer;${borderStyle}" onclick="window.TZApp.selectBrokerChoice('${escapeHtml(b.id)}')">` +
+            `<div style="display:flex;align-items:center;gap:10px;">${radioBadge}<div><div class="broker-row-name">${escapeHtml(b.name)}</div><div class="broker-row-sub" style="color:var(--positive-text);">Connected • Read-only live data${savedNote}</div></div></div>` +
+            `<div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;" onclick="event.stopPropagation()">` +
+            `<button type="button" class="tool-action-pill" style="color:var(--negative-red);min-height:40px;" onclick="window.TZApp.disconnectBroker('${escapeHtml(b.id)}')">Disconnect</button>` +
+            (b.hasByoApp ? `<button type="button" class="tool-action-pill" style="min-height:40px;" onclick="window.TZApp.deleteByoApp('${escapeHtml(b.id)}')">Remove key</button>` : '') +
+            `</div>` +
+            `</div>`
+          );
+        }
+        const subText = b.status === 'EXPIRED'
+          ? 'Session expired • Tap Connect to reconnect'
+          : (b.id === 'angelone'
+              ? 'SmartAPI login (API Key + Client Code + MPIN + TOTP)'
+              : (b.hasByoApp ? `Saved API key (${escapeHtml(b.clientIdMasked || '****')})` : 'Own API key or OAuth (read-only)'));
+        return (
+          `<div class="broker-row-card" style="cursor:pointer;${borderStyle}" onclick="window.TZApp.selectBrokerChoice('${escapeHtml(b.id)}')">` +
+          `<div style="display:flex;align-items:center;gap:10px;flex:1;min-width:160px;">${radioBadge}<div><div class="broker-row-name">${escapeHtml(b.name)}</div><div class="broker-row-sub">${subText}</div></div></div>` +
+          `</div>`
+        );
+      })
+      .join('');
+
+    const chosen = visibleBrokers.find((b) => b.id === state.selectedBrokerChoice) || visibleBrokers[0];
+    const continueLabel = chosen?.status === 'CONNECTED'
+      ? `Activate ${chosen.name} Live Stream`
+      : chosen?.status === 'EXPIRED'
+        ? `Reconnect ${chosen.name}`
+        : `Connect ${chosen?.name || 'Broker'}`;
+    const continueBtn = `<button type="button" id="btn-broker-continue" class="btn-lime-primary" style="width:100%;min-height:46px;font-size:14px;font-weight:800;margin-top:4px;" onclick="window.TZApp.continueSelectedBroker()">${escapeHtml(continueLabel)}</button>`;
+
+    listEl.innerHTML = cardsHtml + continueBtn;
+    renderReferralSections();
+  }
+
+  function selectBrokerChoice(brokerId) {
+    state.selectedBrokerChoice = String(brokerId || '').toLowerCase();
+    renderBrokerConnectSheet();
+  }
+
+  async function continueSelectedBroker() {
+    const id = state.selectedBrokerChoice || 'upstox';
+    const brokers = Array.isArray(state.appConfig?.brokers) ? state.appConfig.brokers : [];
+    const b = brokers.find((x) => x.id === id) || { id, enabled: true, byoEnabled: true, status: 'AVAILABLE' };
+    if (b.status === 'CONNECTED') {
+      await switchDataMode('LIVE_BROKER', id);
+      closeBrokerConnectModal();
+      return;
+    }
+    if (id === 'angelone') {
+      openAngelOneSmartApiForm();
+      return;
+    }
+    if (b.hasByoApp) {
+      await connectBroker(id, 'byo');
+      return;
+    }
+    if (b.partnerEnabled) {
+      await connectBroker(id, 'partner');
+      return;
+    }
+    openByoWizard(id);
+  }
+
+  function openAngelOneSmartApiForm() {
+    state.activeByoWizardBroker = 'angelone';
+    const brokers = Array.isArray(state.appConfig?.brokers) ? state.appConfig.brokers : [];
+    const aoCfg = brokers.find((x) => x.id === 'angelone') || {};
+    const hasServerKey = Boolean(aoCfg.partnerEnabled);
+    const redirectUri = aoCfg.redirectUri || 'https://sikho-trading-api.onrender.com/api/v1/broker/angelone/callback';
+    const listEl = document.getElementById('broker-connect-list');
+    const wizEl = document.getElementById('broker-byo-wizard');
+    if (listEl) listEl.style.display = 'none';
+    if (!wizEl) return;
+    wizEl.style.display = 'block';
+    const apiKeyPlaceholder = hasServerKey
+      ? 'SmartAPI Key (optional — leave blank for Sikho app key, or paste yours)'
+      : 'SmartAPI Key (from smartapi.angelone.in)';
+    wizEl.innerHTML =
+      `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">` +
+      `<div style="font-size:15px;font-weight:800;color:var(--text-primary);">Angel One SmartAPI Login</div>` +
+      `<button type="button" class="tool-action-pill" style="min-height:36px;" onclick="window.TZApp.closeByoWizard()">← Back</button>` +
+      `</div>` +
+      `<div class="broker-row-card" style="flex-direction:column;align-items:stretch;gap:8px;">` +
+      `<div style="font-size:12px;color:var(--text-secondary);">MPIN aur TOTP sirf SmartAPI session token lene ke liye memory me use hote hain — kabhi store nahi hote. Read-only live market data.</div>` +
+      `<div style="display:flex;gap:6px;width:100%;align-items:center;">` +
+      `<input type="text" readonly value="${escapeHtml(redirectUri)}" title="Angel One Redirect URI" style="flex:1;min-height:38px;padding:0 10px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--surface-input);color:var(--text-secondary);font-size:11px;" />` +
+      `<button type="button" class="tool-action-pill" style="min-height:38px;" onclick="window.TZApp.copyByoRedirectUri('${escapeHtml(redirectUri)}')">Copy URI</button>` +
+      `</div>` +
+      `<input id="ao-api-key" type="text" autocomplete="off" placeholder="${escapeHtml(apiKeyPlaceholder)}" style="min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-input);color:var(--text-primary);font-size:13px;" />` +
+      `<input id="ao-client-code" type="text" autocomplete="off" placeholder="Client Code (e.g. A12345)" style="min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-input);color:var(--text-primary);font-size:13px;" />` +
+      `<input id="ao-mpin" type="password" autocomplete="off" placeholder="MPIN / PIN" style="min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-input);color:var(--text-primary);font-size:13px;" />` +
+      `<input id="ao-totp" type="text" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6-digit TOTP" style="min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-input);color:var(--text-primary);font-size:13px;" />` +
+      `<div id="ao-login-error" style="display:none;color:var(--negative-red);font-size:12px;font-weight:600;"></div>` +
+      `<button type="button" id="btn-ao-smartapi-login" class="btn-lime-primary" style="min-height:46px;font-size:14px;" onclick="window.TZApp.submitAngelOneSmartApiLogin()">Connect Angel One Live</button>` +
+      `</div>`;
+  }
+
+  async function submitAngelOneSmartApiLogin() {
+    const brokers = Array.isArray(state.appConfig?.brokers) ? state.appConfig.brokers : [];
+    const aoCfg = brokers.find((x) => x.id === 'angelone') || {};
+    const hasServerKey = Boolean(aoCfg.partnerEnabled);
+    const apiKey = (document.getElementById('ao-api-key')?.value || '').trim();
+    const clientCode = (document.getElementById('ao-client-code')?.value || '').trim();
+    const mpin = (document.getElementById('ao-mpin')?.value || '').trim();
+    const totp = (document.getElementById('ao-totp')?.value || '').trim();
+    const errEl = document.getElementById('ao-login-error');
+    const btnEl = document.getElementById('btn-ao-smartapi-login');
+    if ((!apiKey && !hasServerKey) || !clientCode || !mpin || !/^\d{6}$/.test(totp)) {
+      if (errEl) {
+        errEl.textContent = hasServerKey
+          ? 'Client Code, MPIN aur 6-digit TOTP sab bharna zaroori hai.'
+          : 'API Key, Client Code, MPIN aur 6-digit TOTP sab bharna zaroori hai.';
+        errEl.style.display = 'block';
+      }
+      return;
+    }
+    if (errEl) errEl.style.display = 'none';
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Connecting...'; }
+    try {
+      await apiFetch('/api/v1/broker/angelone/smartapi/login', {
+        method: 'POST',
+        body: JSON.stringify({ apiKey, clientCode, mpin, totp }),
+      });
+      closeByoWizard();
+      await fetchAppConfig();
+      await switchDataMode('LIVE_BROKER', 'angelone');
+      closeBrokerConnectModal();
+      showBrandedAlert('Broker Connected', 'Connected Angel One SmartAPI for live read-only market data.');
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = mapBrokerErrorMessage(err?.message);
+        errEl.style.display = 'block';
+      }
+    } finally {
+      if (btnEl) { btnEl.disabled = false; btnEl.textContent = 'Connect Angel One Live'; }
+    }
+  }
+
+  function mapBrokerErrorMessage(errOrReason) {
+    const raw = String(errOrReason || '').toLowerCase();
+    if (raw.includes('user_cancelled') || raw.includes('cancel')) return 'Aapne broker login cancel kar diya. Koi change nahi hua.';
+    if (raw.includes('redirect') || raw.includes('mismatch')) return 'Redirect URI match nahi hua. Broker console me exact Redirect URI copy-paste karein.';
+    if (raw.includes('invalid_byo') || raw.includes('invalid api') || raw.includes('unauthorized') || raw.includes('401') || raw.includes('403') || raw.includes('invalid_credentials')) {
+      return 'API Key ya Secret galat lag raha hai. Broker console se check karke dobara dalein.';
+    }
+    if (raw.includes('expired')) return 'Daily broker token expire ho gaya. 1-tap Reconnect se dobara login karein.';
+    if (raw.includes('market_closed') || raw.includes('closed')) return 'Market abhi band hai — last close price dikh raha hai.';
+    if (raw.includes('502') || raw.includes('503') || raw.includes('down') || raw.includes('network') || raw.includes('timeout')) {
+      return 'Broker server abhi respond nahi kar raha. Thodi der baad try karein.';
+    }
+    return String(errOrReason || 'Broker connect nahi ho paaya. Dobara try karein.');
+  }
+
+  function openByoWizard(brokerId) {
+    const brokers = Array.isArray(state.appConfig?.brokers) ? state.appConfig.brokers : [];
+    const b = brokers.find((x) => x.id === brokerId) || { id: brokerId, name: formatBrokerDisplayName(brokerId) };
+    const redirectUri = b.redirectUri || `https://sikho-trading-api.onrender.com/api/v1/broker/${encodeURIComponent(brokerId)}/callback`;
+    const consoleUrl = brokerId === 'upstox'
+      ? 'https://account.upstox.com/developer/apps'
+      : 'https://myapi.fyers.in/dashboard';
+    state.activeByoWizardBroker = brokerId;
+
+    const listEl = document.getElementById('broker-connect-list');
+    const wizEl = document.getElementById('broker-byo-wizard');
+    if (listEl) listEl.style.display = 'none';
+    if (!wizEl) return;
+    wizEl.style.display = 'block';
+    wizEl.innerHTML =
+      `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">` +
+      `<div style="font-size:15px;font-weight:800;color:var(--text-primary);">${escapeHtml(b.name)} • Own API Key Setup</div>` +
+      `<button type="button" class="tool-action-pill" style="min-height:36px;" onclick="window.TZApp.closeByoWizard()">← Back</button>` +
+      `</div>` +
+      `<div style="display:flex;flex-direction:column;gap:10px;font-size:12.5px;color:var(--text-secondary);">` +
+      `<div class="broker-row-card" style="flex-direction:column;align-items:flex-start;gap:6px;">` +
+      `<strong style="color:var(--text-primary);">Step 1: Developer Console kholo</strong>` +
+      `<span>Apne ${escapeHtml(b.name)} account se developer console me login karo.</span>` +
+      `<button type="button" class="tool-action-pill" style="min-height:40px;" onclick="window.TZApp.openExternalLink('${escapeHtml(consoleUrl)}')">Open ${escapeHtml(b.name)} Console ↗</button>` +
+      `</div>` +
+      `<div class="broker-row-card" style="flex-direction:column;align-items:flex-start;gap:6px;">` +
+      `<strong style="color:var(--text-primary);">Step 2: Naya App banao aur Redirect URI paste karo</strong>` +
+      `<div style="display:flex;gap:6px;width:100%;align-items:center;">` +
+      `<input type="text" readonly value="${escapeHtml(redirectUri)}" style="flex:1;min-height:40px;padding:0 10px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--surface-input);color:var(--text-primary);font-size:11.5px;" />` +
+      `<button type="button" class="tool-action-pill" style="min-height:40px;" onclick="window.TZApp.copyByoRedirectUri('${escapeHtml(redirectUri)}')">Copy URI</button>` +
+      `</div></div>` +
+      `<div class="broker-row-card" style="flex-direction:column;align-items:stretch;gap:8px;">` +
+      `<strong style="color:var(--text-primary);">Step 3: API Key aur Secret paste karo</strong>` +
+      `<input id="byo-client-id" type="text" autocomplete="off" placeholder="API Key (Client ID)" style="min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-input);color:var(--text-primary);font-size:13px;" />` +
+      `<input id="byo-client-secret" type="password" autocomplete="off" placeholder="API Secret (encrypted store hoga)" style="min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-input);color:var(--text-primary);font-size:13px;" />` +
+      `<div id="byo-wizard-error" style="display:none;color:var(--negative-red);font-size:12px;font-weight:600;"></div>` +
+      `</div>` +
+      `<button type="button" id="btn-byo-test-connect" class="btn-lime-primary" style="min-height:46px;font-size:14px;" onclick="window.TZApp.submitByoWizard('${escapeHtml(brokerId)}')">Step 4: Test &amp; Connect</button>` +
+      `</div>`;
+  }
+
+  function closeByoWizard() {
+    state.activeByoWizardBroker = null;
+    const listEl = document.getElementById('broker-connect-list');
+    const wizEl = document.getElementById('broker-byo-wizard');
+    if (listEl) listEl.style.display = 'flex';
+    if (wizEl) {
+      wizEl.style.display = 'none';
+      wizEl.innerHTML = '';
+    }
+  }
+
+  function copyByoRedirectUri(uri) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(uri);
+      }
+      showBrandedAlert('Copied', 'Redirect URI clipboard me copy ho gaya.');
+    } catch {
+      showBrandedAlert('Redirect URI', uri);
+    }
+  }
+
+  async function submitByoWizard(brokerId) {
+    const idEl = document.getElementById('byo-client-id');
+    const secEl = document.getElementById('byo-client-secret');
+    const errEl = document.getElementById('byo-wizard-error');
+    const btnEl = document.getElementById('btn-byo-test-connect');
+    const clientId = (idEl?.value || '').trim();
+    const clientSecret = (secEl?.value || '').trim();
+    if (!clientId || clientId.length < 6 || !clientSecret || clientSecret.length < 6) {
+      if (errEl) {
+        errEl.textContent = 'Valid API Key aur API Secret dono paste karein (minimum 6 characters).';
+        errEl.style.display = 'block';
+      }
+      return;
+    }
+    if (errEl) errEl.style.display = 'none';
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Connecting...'; }
+    try {
+      await apiFetch(`/api/v1/broker/${encodeURIComponent(brokerId)}/byo/register`, {
+        method: 'POST',
+        body: JSON.stringify({ clientId, clientSecret }),
+      });
+      if (secEl) secEl.value = '';
+      await fetchAppConfig();
+      const res = await apiFetch(`/api/v1/broker/${encodeURIComponent(brokerId)}/byo/connect-url`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res && res.authUrl) {
+        closeByoWizard();
+        openExternalLink(res.authUrl);
+      }
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = mapBrokerErrorMessage(err?.message);
+        errEl.style.display = 'block';
+      }
+    } finally {
+      if (btnEl) { btnEl.disabled = false; btnEl.textContent = 'Step 4: Test & Connect'; }
+    }
+  }
+
+  async function deleteByoApp(brokerId) {
+    try {
+      await apiFetch(`/api/v1/broker/${encodeURIComponent(brokerId)}/byo`, { method: 'DELETE' });
+      state.dataMode = 'PRACTICE';
+      state.connectedBroker = null;
+      await fetchAppConfig();
+      renderBrokerConnectSheet();
+      await refreshQuotesAndChartAfterModeChange();
+      showBrandedAlert('API Key Removed', 'Aapki API key aur broker connection delete kar diye gaye.');
+    } catch (err) {
+      showBrandedAlert('Remove Failed', mapBrokerErrorMessage(err?.message));
+    }
+  }
+
+  function openBrokerConnectModal() {
+    state.activeByoWizardBroker = null;
+    const listEl = document.getElementById('broker-connect-list');
+    if (listEl) listEl.style.display = 'flex';
+    renderBrokerConnectSheet();
+    const modal = document.getElementById('modal-broker-connect');
+    if (modal) modal.style.display = 'flex';
+  }
+
+  function closeBrokerConnectModal() {
+    const modal = document.getElementById('modal-broker-connect');
+    if (modal) modal.style.display = 'none';
+  }
+
+  async function refreshQuotesAndChartAfterModeChange() {
+    // Flush the chart datafeed FIRST: it may be holding PRACTICE bars and quotes that must not
+    // survive into LIVE_BROKER (or vice versa). Every mode-change path funnels through here.
+    try {
+      resetChartDatafeed('mode_switch');
+    } catch (_) {}
+    try {
+      state.wsSubscribed = new Set();
+      sendWsSubscribe(collectDesiredSubscriptions());
+    } catch {}
+    await Promise.all([
+      loadExploreData().catch(() => {}),
+      loadWatchlists().catch(() => {}),
+      refreshAccountAndPortfolio().catch(() => {}),
+    ]);
+    if (state.chartOpen && typeof refreshActiveChart === 'function') {
+      refreshActiveChart();
+    }
+  }
+
+  async function switchDataMode(mode, brokerId) {
+    const target = String(mode || '').toUpperCase();
+    if (target !== 'PRACTICE' && target !== 'LIVE_BROKER') return;
+    const chartChip = document.getElementById('chart-data-mode-chip');
+    if (target === 'LIVE_BROKER' && chartChip) {
+      chartChip.textContent = 'Connecting...';
+    }
+    try {
+      const res = await apiFetch('/api/v1/data-mode', {
+        method: 'POST',
+        body: JSON.stringify({ mode: target, ...(brokerId ? { broker: brokerId } : {}) }),
+      });
+      state.dataMode = res.mode === 'LIVE_BROKER' ? 'LIVE_BROKER' : 'PRACTICE';
+      if (res.broker) state.connectedBroker = String(res.broker).toLowerCase();
+      state.appConfig.dataMode = state.dataMode;
+      if (state.dataMode === 'LIVE_BROKER') {
+        const expBanner = document.getElementById('broker-expired-banner');
+        if (expBanner) expBanner.style.display = 'none';
+      }
+      renderDataModeAndBrokerUI();
+      renderBrokerConnectSheet();
+      await refreshQuotesAndChartAfterModeChange();
+    } catch (err) {
+      showBrandedAlert('Data Mode Switch Failed', err?.message || 'Could not switch market data mode.');
+    }
+  }
+
+  async function connectBroker(brokerId, mode) {
+    if (mode === 'wizard') {
+      openByoWizard(brokerId);
+      return;
+    }
+    const endpoint = mode === 'byo'
+      ? `/api/v1/broker/${encodeURIComponent(brokerId)}/byo/connect-url`
+      : `/api/v1/broker/${encodeURIComponent(brokerId)}/connect-url`;
+    try {
+      const res = await apiFetch(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res && res.authUrl) {
+        openExternalLink(res.authUrl);
+      }
+    } catch (err) {
+      showBrandedAlert('Broker Connect Unavailable', mapBrokerErrorMessage(err?.message));
+    }
+  }
+
+  async function disconnectBroker(brokerId) {
+    try {
+      await apiFetch('/api/v1/broker/disconnect', {
+        method: 'POST',
+        body: JSON.stringify({ broker: brokerId }),
+      });
+      state.dataMode = 'PRACTICE';
+      state.connectedBroker = null;
+      await fetchAppConfig();
+      renderBrokerConnectSheet();
+      await refreshQuotesAndChartAfterModeChange();
+      showBrandedAlert('Broker Disconnected', 'Switched back to Practice • Simulated mode.');
+    } catch (err) {
+      showBrandedAlert('Disconnect Failed', err?.message || 'Could not disconnect broker.');
+    }
+  }
+
+  async function handleBrokerExpiredEvent(msg) {
+    state.dataMode = 'PRACTICE';
+    if (state.appConfig) state.appConfig.dataMode = 'PRACTICE';
+    const banner = document.getElementById('broker-expired-banner');
+    const textEl = document.getElementById('broker-expired-text');
+    const brokerName = formatBrokerDisplayName(msg?.broker || state.connectedBroker);
+    if (textEl) {
+      textEl.textContent = `${brokerName} session expired. Switched to Practice • Simulated.`;
+    }
+    if (banner) banner.style.display = 'flex';
+    renderDataModeAndBrokerUI();
+    showBrandedAlert('Broker Session Expired', `${brokerName} token expired. Auto-switched to Practice mode. Tap Reconnect to resume live data.`);
+    await fetchAppConfig();
+    await refreshQuotesAndChartAfterModeChange();
+  }
+
+  window.onBrokerOAuthCallback = async function (broker, status, reason) {
+    await fetchAppConfig();
+    if (status === 'success') {
+      state.connectedBroker = String(broker || '').toLowerCase() || state.connectedBroker;
+      await switchDataMode('LIVE_BROKER');
+      closeBrokerConnectModal();
+      showBrandedAlert(
+        'Broker Connected',
+        `Connected ${formatBrokerDisplayName(broker)} for live read-only market data. All orders remain virtual.`
+      );
+    } else {
+      renderBrokerConnectSheet();
+      showBrandedAlert(
+        'Broker Login Not Completed',
+        reason ? `Broker authorization ended (${reason}).` : 'Broker authorization was cancelled or failed.'
+      );
+    }
+  };
+
   async function refreshFeedHealth() {
     try {
       const h = await apiFetch('/api/v1/feed-health');
       state.feedHealth = h;
+      updateMarketDataLabels(h);
       // Measured clock correction: the backend timestamp lets the countdown follow the exchange
       // clock even when the phone's clock is skewed. Network latency shifts this by ~RTT/2.
       noteServerClock(h.serverTimestamp);
-      const src = h.activeProvider?.source || 'UPSTOX';
+      const src = h.activeProvider?.source || 'DEMO';
       const mktOpen = h.marketSession?.isMarketOpen ? 'Market OPEN' : 'Market CLOSED';
       const provEl = document.getElementById('header-provider-label');
       if (provEl) provEl.textContent = `${src} V3 • ${mktOpen} • Virtual Funds`;
-      document.getElementById('prof-provider-title').textContent = `Primary Provider: ${src} (${h.activeProvider?.status || 'ACTIVE'})`;
-      document.getElementById('prof-provider-sub').textContent =
-        h.activeProvider?.message || h.marketSession?.note || '';
+      const profProvTitle = document.getElementById('prof-provider-title');
+      if (profProvTitle) profProvTitle.textContent = `Primary Provider: ${src} (${h.activeProvider?.status || 'ACTIVE'})`;
+      const profProvSub = document.getElementById('prof-provider-sub');
+      if (profProvSub) profProvSub.textContent = h.activeProvider?.message || h.marketSession?.note || '';
     } catch { }
   }
 
@@ -1903,7 +2805,9 @@
       }
     }
 
-    if (state.access?.accessMode === 'FREE_LAUNCH') {
+    if (!SUBSCRIPTIONS_ENABLED || state.access?.accessMode === 'FREE_LAUNCH') {
+      const badgeWrap = document.getElementById('prof-tier-badge-container');
+      if (badgeWrap) badgeWrap.style.display = 'none';
       if (badgeEl) badgeEl.style.display = 'none';
       const subBanner = document.getElementById('prof-sub-banner');
       if (subBanner) subBanner.style.display = 'none';
@@ -2125,11 +3029,11 @@
                   ${avatarHtml}
                   <span class="idx-name">${inst.symbol}</span>
                 </div>
-                <span class="expiry-e-badge" style="background:#f59e0b;color:#000;font-weight:700;">PRO</span>
+                ${SUBSCRIPTIONS_ENABLED ? '<span class="expiry-e-badge" style="background:#f59e0b;color:#000;font-weight:700;">PRO</span>' : ''}
               </div>
               <div class="idx-card-bottom">
                 <span class="idx-ltp" style="font-size:12.5px;color:#f59e0b;font-weight:700;">🔒 LOCKED</span>
-                <span class="idx-chg" style="color:#0ea5e9;font-size:11px;font-weight:700;">Upgrade ➔</span>
+                ${SUBSCRIPTIONS_ENABLED ? '<span class="idx-chg" style="color:#0ea5e9;font-size:11px;font-weight:700;">Upgrade ➔</span>' : '<span class="idx-chg" style="font-size:11px;color:var(--text-secondary);">Restricted</span>'}
               </div>
             </div>
           `;
@@ -2382,7 +3286,7 @@
                   <div class="inst-symbol-row">
                     <span class="inst-symbol">${inst.symbol}</span>
                     <span class="tag-exch">MCX</span>
-                    <span class="expiry-e-badge" style="background:#f59e0b;color:#000;font-weight:700;">PRO</span>
+                    ${SUBSCRIPTIONS_ENABLED ? '<span class="expiry-e-badge" style="background:#f59e0b;color:#000;font-weight:700;">PRO</span>' : ''}
                   </div>
                   <div class="inst-name-sub">
                     ${inst.quotationUnit || ''} ${tickValStr ? `• <span class="tag-tick-val">${tickValStr}</span>` : ''}
@@ -2391,8 +3295,8 @@
               </div>
               <div class="inst-right">
                 <div class="inst-price-col" style="text-align:right;">
-                  <span class="inst-ltp-val" style="color:#f59e0b;font-weight:700;font-size:12.5px;">🔒 PRO ONLY</span>
-                  <span class="inst-chg-val" style="color:#0ea5e9;font-size:11px;font-weight:600;">Upgrade to view</span>
+                  <span class="inst-ltp-val" style="color:#f59e0b;font-weight:700;font-size:12.5px;">${SUBSCRIPTIONS_ENABLED ? '🔒 PRO ONLY' : '🔒 LOCKED'}</span>
+                  <span class="inst-chg-val" style="color:#0ea5e9;font-size:11px;font-weight:600;">${SUBSCRIPTIONS_ENABLED ? 'Upgrade to view' : 'Restricted'}</span>
                 </div>
               </div>
             </div>
@@ -3624,8 +4528,10 @@
   }
   function initLightweightChartInstance() {
     const container = document.getElementById('tv-main-chart');
-    const isKlineEngine = typeof SikhoChartAdapter !== 'undefined' &&
-      SikhoChartAdapter.getEngine() === 'klinechart';
+    const activeEngine = (typeof SikhoChartAdapter !== 'undefined' && SikhoChartAdapter.getEngine())
+      ? SikhoChartAdapter.getEngine()
+      : 'lightweight';
+    const isTvEngine = activeEngine === 'chartinglibrary';
 
     const currentAdp = (typeof getActiveChartAdapter === 'function') ? getActiveChartAdapter() : (typeof window !== 'undefined' ? window.activeChartAdapter : null);
     if (currentAdp) {
@@ -3641,7 +4547,7 @@
       return;
     }
 
-    if (tvChart && !isKlineEngine) {
+    if (tvChart && !isTvEngine) {
       const targetKey = (state.activeInstrument?.globalId || '') + ':' + (state.activeTimeframe || '5m');
       if (state.chartDataKey !== targetKey) {
         state.candles=[]; candleSeries.setData([]);
@@ -3661,17 +4567,36 @@
       return;
     }
 
-    if (container) container.innerHTML = '';
+    if (container) {
+      container.innerHTML = '';
+      if (container.clientHeight === 0 || container.clientWidth === 0) {
+        container.style.minHeight = '320px';
+        container.style.width = '100%';
+      }
+    }
 
-    if (isKlineEngine) {
-      setActiveChartAdapter(SikhoChartAdapter.createAdapter('klinechart'));
+    if (isTvEngine && typeof SikhoChartAdapter !== 'undefined') {
+      const leftBar = typeof document !== 'undefined' ? document.getElementById('chart-drawing-toolbar-left') : null;
+      const svgLayer = typeof document !== 'undefined' ? document.getElementById('drawing-svg-layer') : null;
+      if (leftBar) leftBar.style.display = 'none';
+      if (svgLayer) svgLayer.style.display = 'none';
+
+      const nextAdp = SikhoChartAdapter.createAdapter(activeEngine);
+      if (typeof setActiveChartAdapter === 'function') setActiveChartAdapter(nextAdp);
+      else if (typeof window !== 'undefined') window.activeChartAdapter = nextAdp;
+
       activeChartAdapter.init(container, {
         isDark: resolveEffectiveTheme() === 'dark',
+        datafeed: (typeof window !== 'undefined' && window.SikhoTvDatafeed)
+          ? window.SikhoTvDatafeed.createDefaultDatafeed()
+          : undefined,
+        favoriteIndicators: (typeof SikhoChartAdapter !== 'undefined' && SikhoChartAdapter.getUserFavorites)
+          ? SikhoChartAdapter.getUserFavorites(state.user?.id)
+          : [],
         onCrosshair: (param) => {
           let bar = null;
-          if (param && param.kLineData) bar = param.kLineData;
-          else if (param && param.Data) bar = param.Data;
-          else if (param && param.KData) bar = param.KData;
+          if (param && param.Data) bar = param.Data;
+          else if (param && param.bar) bar = param.bar;
           if (!bar) {
             if (!state.isUserScrolledBack && !state.historicalInspection) {
               inspectedCandleTime = null;
@@ -4680,31 +5605,6 @@
     renderIndicatorsList();
   }
 
-  function toggleChartEngineRollback() {
-    if (typeof SikhoChartAdapter === 'undefined') return;
-    const current = SikhoChartAdapter.getEngine();
-    const next = current === 'klinechart' ? 'lightweight' : 'klinechart';
-    SikhoChartAdapter.setEngine(next);
-
-    const badge = document.getElementById('chart-engine-badge');
-    if (badge) badge.textContent = `Engine: ${next === 'klinechart' ? 'KLineChart' : 'Lightweight (Rollback)'}`;
-
-    const rollAdp = (typeof getActiveChartAdapter === 'function') ? getActiveChartAdapter() : null;
-    if (rollAdp) {
-      rollAdp.destroy();
-      setActiveChartAdapter(null);
-    }
-    tvChart = null;
-    candleSeries = null;
-    const modal = document.getElementById('modal-indicators');
-    if (modal) modal.classList.remove('active');
-    initLightweightChartInstance();
-    if (state.candles && state.candles.length > 0) {
-      candleSeries.setData(state.candles);
-    }
-    showBrandedAlert('Chart Engine Changed', `Switched to ${next === 'klinechart' ? 'KLineChart' : 'Lightweight Charts (Fallback)'}.`);
-  }
-
   function selectLeftDrawingTool(toolId) {
     const btns = document.querySelectorAll('#chart-drawing-toolbar-left .tv-draw-btn');
     btns.forEach((b) => {
@@ -5131,6 +6031,93 @@
     recalcOrderMarginPreview();
   }
 
+  function detectOrderSegment(inst, productType) {
+    const exch = (inst?.exchange || '').toUpperCase();
+    const type = (inst?.instrumentType || '').toUpperCase();
+    const sym = (inst?.symbol || '').toUpperCase();
+    const prod = (productType || '').toUpperCase();
+
+    if (exch === 'MCX') {
+      const isOpt = type === 'OPTCOM' || type === 'OPTFUT' || /(\d+|[-_\s])(CE|PE)$/.test(sym);
+      return isOpt ? 'OPTIONS_COMMODITY' : 'FUTURES_COMMODITY';
+    }
+    if (type === 'EQUITY_STOCK') {
+      return prod === 'DELIVERY' || prod === 'CNC' ? 'EQUITY_DELIVERY' : 'EQUITY_INTRADAY';
+    }
+    if (type.startsWith('OPT') || type === 'CE' || type === 'PE' || /(\d+|[-_\s])(CE|PE)$/.test(sym)) {
+      return 'OPTIONS_EQUITY';
+    }
+    if (type.startsWith('FUT') || /(\d+|[-_\s])FUT$/.test(sym) || (exch === 'NFO' || exch === 'BFO')) {
+      return 'FUTURES_EQUITY';
+    }
+    return prod === 'DELIVERY' || prod === 'CNC' ? 'EQUITY_DELIVERY' : 'EQUITY_INTRADAY';
+  }
+
+  function computeOrderStatutoryCharges(segment, side, turnover, exchange, symbolHint) {
+    const isBuy = side === 'BUY';
+    const isSell = side === 'SELL';
+    const exchRaw = (exchange || 'NSE').toUpperCase();
+    const symRaw = (symbolHint || '').toUpperCase();
+    const isBse = exchRaw.includes('BSE') || exchRaw === 'BFO' || symRaw.includes('SENSEX') || symRaw.includes('BANKEX');
+    const roundPaise = (v) => Math.round((v + Number.EPSILON) * 100) / 100;
+
+    let brokerage = 0;
+    if (segment === 'EQUITY_DELIVERY') {
+      brokerage = 0;
+    } else if (segment === 'OPTIONS_EQUITY' || segment === 'OPTIONS_COMMODITY') {
+      brokerage = 20;
+    } else {
+      brokerage = Math.min(20, turnover * 0.0003);
+    }
+
+    let stt = 0;
+    if (segment === 'EQUITY_DELIVERY') {
+      stt = Math.round(turnover * 0.001);
+    } else if (isSell) {
+      if (segment === 'EQUITY_INTRADAY') stt = Math.round(turnover * 0.00025);
+      else if (segment === 'FUTURES_EQUITY') stt = Math.round(turnover * 0.0002);
+      else if (segment === 'OPTIONS_EQUITY') stt = Math.round(turnover * 0.001);
+      else if (segment === 'FUTURES_COMMODITY') stt = Math.round(turnover * 0.0001);
+      else if (segment === 'OPTIONS_COMMODITY') stt = Math.round(turnover * 0.0005);
+    }
+
+    let exchRate = 0.0000297;
+    if (segment === 'EQUITY_DELIVERY' || segment === 'EQUITY_INTRADAY') {
+      exchRate = isBse ? 0.0000375 : 0.0000297;
+    } else if (segment === 'FUTURES_EQUITY') {
+      exchRate = isBse ? 0.000015 : 0.0000173;
+    } else if (segment === 'OPTIONS_EQUITY') {
+      exchRate = isBse ? 0.000325 : 0.0003503;
+    } else if (segment === 'FUTURES_COMMODITY') {
+      exchRate = 0.000021;
+    } else if (segment === 'OPTIONS_COMMODITY') {
+      exchRate = 0.000418;
+    }
+    const exchangeCharges = roundPaise(turnover * exchRate);
+    const sebiCharges = roundPaise(turnover * 0.000001);
+
+    let stampDuty = 0;
+    if (isBuy) {
+      if (segment === 'EQUITY_DELIVERY') stampDuty = Math.round(turnover * 0.00015);
+      else if (segment === 'EQUITY_INTRADAY') stampDuty = Math.round(turnover * 0.00003);
+      else if (segment === 'FUTURES_EQUITY' || segment === 'FUTURES_COMMODITY') stampDuty = Math.round(turnover * 0.00002);
+      else if (segment === 'OPTIONS_EQUITY' || segment === 'OPTIONS_COMMODITY') stampDuty = Math.round(turnover * 0.00003);
+    }
+
+    const gst = roundPaise((brokerage + exchangeCharges + sebiCharges) * 0.18);
+    const totalCharges = roundPaise(brokerage + stt + exchangeCharges + sebiCharges + stampDuty + gst);
+
+    return {
+      brokerage: roundPaise(brokerage),
+      stt,
+      exchangeCharges,
+      sebiCharges,
+      stampDuty,
+      gst,
+      totalCharges,
+    };
+  }
+
   function recalcOrderMarginPreview() {
     const inst = state.orderTicket.instrument;
     if (!inst) return;
@@ -5192,11 +6179,63 @@
       margin = notionalTurnover * (inst.marginMultiplier || 0.12);
     }
 
-    const charges = Math.max(20, notionalTurnover * 0.0002);
+    const segment = detectOrderSegment(inst, state.orderTicket.productType);
+    const legCharges = computeOrderStatutoryCharges(
+      segment,
+      state.orderTicket.side || 'BUY',
+      notionalTurnover,
+      inst.exchange,
+      inst.symbol
+    );
+
+    // Compute round-trip breakeven estimate
+    const oppositeSide = (state.orderTicket.side || 'BUY') === 'BUY' ? 'SELL' : 'BUY';
+    const oppositeCharges = computeOrderStatutoryCharges(
+      segment,
+      oppositeSide,
+      notionalTurnover,
+      inst.exchange,
+      inst.symbol
+    );
+    const roundTripCharges = Math.round((legCharges.totalCharges + oppositeCharges.totalCharges + Number.EPSILON) * 100) / 100;
+    const effectiveQty = qty * quoteRatio;
+    const breakevenPts = effectiveQty > 0 ? (roundTripCharges / effectiveQty) : 0;
+
     const tickValue = (inst.tickSize || 0.05) * quoteRatio * (inst.lotSize || 1);
 
     document.getElementById('ticket-margin-req').textContent = fmtINR(margin);
-    document.getElementById('ticket-charges-est').textContent = fmtINR(charges);
+    document.getElementById('ticket-charges-est').textContent = fmtINR(legCharges.totalCharges);
+
+    // Update Charges Breakdown Drawer elements
+    const summaryValEl = document.getElementById('ticket-charges-summary-val');
+    if (summaryValEl) summaryValEl.textContent = fmtINR(legCharges.totalCharges);
+
+    const bdBrokerage = document.getElementById('ticket-bd-brokerage');
+    if (bdBrokerage) bdBrokerage.textContent = fmtINR(legCharges.brokerage);
+
+    const bdStt = document.getElementById('ticket-bd-stt');
+    if (bdStt) bdStt.textContent = fmtINR(legCharges.stt);
+
+    const bdExchange = document.getElementById('ticket-bd-exchange');
+    if (bdExchange) bdExchange.textContent = fmtINR(legCharges.exchangeCharges);
+
+    const bdSebi = document.getElementById('ticket-bd-sebi');
+    if (bdSebi) bdSebi.textContent = fmtINR(legCharges.sebiCharges);
+
+    const bdStamp = document.getElementById('ticket-bd-stamp');
+    if (bdStamp) bdStamp.textContent = fmtINR(legCharges.stampDuty);
+
+    const bdGst = document.getElementById('ticket-bd-gst');
+    if (bdGst) bdGst.textContent = fmtINR(legCharges.gst);
+
+    const bdTotal = document.getElementById('ticket-bd-total');
+    if (bdTotal) bdTotal.textContent = fmtINR(legCharges.totalCharges);
+
+    const bdRoundtrip = document.getElementById('ticket-bd-roundtrip');
+    if (bdRoundtrip) bdRoundtrip.textContent = fmtINR(roundTripCharges);
+
+    const bdBreakeven = document.getElementById('ticket-bd-breakeven');
+    if (bdBreakeven) bdBreakeven.textContent = `+₹${breakevenPts.toFixed(2)} pts`;
 
     const expBadge = document.getElementById('ticket-exposure-badge');
     if (expBadge) expBadge.textContent = `Notional: ${fmtINR(notionalTurnover)}`;
@@ -5590,9 +6629,15 @@
 
     const hintEl = document.getElementById('custom-capital-tier-hint');
     if (hintEl) {
-      hintEl.textContent = isPro
-        ? 'PRO TIER: Any custom amount up to ₹10 Crore'
-        : 'FREE TIER: ₹1,00,000 to ₹20,00,000 • Upgrade to Pro for up to ₹10 Crore';
+      if (!SUBSCRIPTIONS_ENABLED) {
+        hintEl.textContent = isPro
+          ? 'Custom practice capital: ₹1,00,000 up to ₹10 Crore'
+          : 'Practice capital range: ₹1,00,000 to ₹20,00,000';
+      } else {
+        hintEl.textContent = isPro
+          ? 'PRO TIER: Any custom amount up to ₹10 Crore'
+          : 'FREE TIER: ₹1,00,000 to ₹20,00,000 • Upgrade to Pro for up to ₹10 Crore';
+      }
     }
 
     const inputCustom = document.getElementById('input-custom-reset-capital');
@@ -5664,7 +6709,12 @@
     }
 
     if (!isPro && val > 2000000) {
-      showBrandedAlert('Tier Limit', 'Free tier users can select up to ₹20,00,000 (₹20 Lakhs). Upgrade to Pro for practice capital up to ₹10 Crore.');
+      showBrandedAlert(
+        'Capital Limit',
+        SUBSCRIPTIONS_ENABLED
+          ? 'Free tier users can select up to ₹20,00,000 (₹20 Lakhs). Upgrade to Pro for practice capital up to ₹10 Crore.'
+          : 'Maximum selectable practice capital is ₹20,00,000 (₹20 Lakhs).'
+      );
       return;
     }
 
@@ -5718,6 +6768,7 @@
   let selectedPlanId = 'plan_month_100';
 
   function openSubscriptionPlansModal() {
+    if (!SUBSCRIPTIONS_ENABLED) return;
     if(state.access?.accessMode==='FREE_LAUNCH'){showBrandedAlert('Account Access','All supported paper-trading features are unlocked.');return;}
     const modal = document.getElementById('modal-subscription');
     if (!modal) return;
@@ -5747,6 +6798,7 @@
   }
 
   async function initiateSubscriptionPurchase() {
+    if (!SUBSCRIPTIONS_ENABLED) return;
     if (window.TradingzoneNative && typeof window.TradingzoneNative.launchBillingFlow === 'function') {
       window.TradingzoneNative.launchBillingFlow(selectedPlanId);
       return;
@@ -6144,15 +7196,23 @@
   });
 
   function collectDesiredSubscriptions() {
-    const subs = new Set(
-      (state.selectedIndices && state.selectedIndices.length)
-        ? state.selectedIndices
-        : ['NSE:NIFTY 50:99926000', 'NSE:BANKNIFTY:99926009', 'BSE:SENSEX:99919000']
-    );
+    const subs = new Set();
+    // Keep benchmark index strip first (max 3)
+    const indices = (state.selectedIndices && state.selectedIndices.length)
+      ? state.selectedIndices
+      : ['NSE:NIFTY 50:99926000', 'NSE:BANKNIFTY:99926009', 'BSE:SENSEX:99919000'];
+    for (const gid of indices) {
+      if (gid) subs.add(gid);
+    }
+    // Priority 1: Active Chart
     if (state.chartOpen && state.activeInstrument?.globalId) {
       subs.add(state.activeInstrument.globalId);
     }
-    if(state.orderTicket?.open&&state.orderTicket.instrument?.globalId)subs.add(state.orderTicket.instrument.globalId);
+    // Priority 2: Order Ticket
+    if (state.orderTicket?.open && state.orderTicket.instrument?.globalId) {
+      subs.add(state.orderTicket.instrument.globalId);
+    }
+    // Priority 3: Open Positions (MTM)
     if (state.positionsData?.positions) {
       for (const p of state.positionsData.positions) {
         if (p.globalInstrumentId && Math.abs(p.quantity || 0) > 0) {
@@ -6160,18 +7220,19 @@
         }
       }
     }
+    // Priority 4: Watchlist
     if (state.watchlists?.[0]?.instruments) {
       for (const gid of state.watchlists[0].instruments) {
         if (gid) subs.add(gid);
       }
     }
-    // Keep the visible option-chain contracts streaming across reconnects.
+    // Priority 5: Option Chain
     if (state.optionChain?.subscribed) {
       for (const gid of state.optionChain.subscribed) {
         if (gid) subs.add(gid);
       }
     }
-    return Array.from(subs);
+    return Array.from(subs).slice(0, 100);
   }
 
   function sendWsSubscribe(symbols) {
@@ -6286,6 +7347,10 @@
             return;
           }
           if(msg.type==='TRADING_CHANGED'){scheduleTradingReconcile();return;}
+          if (msg.type === 'broker_expired' || msg.type === 'BROKER_EXPIRED') {
+            handleBrokerExpiredEvent(msg);
+            return;
+          }
           if (msg.type === 'POSITION_PROTECTION_UPDATED' && msg.position) {
             applyRemotePositionProtectionUpdate(msg.position);
             scheduleTradingReconcile();
@@ -6812,15 +7877,23 @@
     }
   }
 
-  // Historical Replay Mode
+  // Historical Replay Mode (TradingView datafeed truncation)
   function toggleReplayMode() {
-    if (state.candles.length < 15) return;
-    state.replayMode = !state.replayMode;
+    const isTv = Boolean(activeChartAdapter && activeChartAdapter.ownsData);
     const bar = document.getElementById('chart-replay-bar');
+    if (!isTv && state.candles.length < 15) return;
+    state.replayMode = !state.replayMode;
     if (state.replayMode) {
-      state.allReplayCandles = [...state.candles];
-      state.replayIndex = Math.max(10, Math.floor(state.allReplayCandles.length * 0.7));
-      candleSeries.setData(state.allReplayCandles.slice(0, state.replayIndex));
+      if (isTv && typeof activeChartAdapter.startReplay === 'function') {
+        const tfSec = window.SikhoTvDatafeed ? window.SikhoTvDatafeed.timeframeSeconds(state.activeTimeframe || '5m') : 300;
+        const cutoffSec = Math.floor(Date.now() / 1000) - tfSec * 30;
+        state.replayCursorSec = cutoffSec;
+        activeChartAdapter.startReplay(cutoffSec);
+      } else {
+        state.allReplayCandles = [...state.candles];
+        state.replayIndex = Math.max(10, Math.floor(state.allReplayCandles.length * 0.7));
+        candleSeries.setData(state.allReplayCandles.slice(0, state.replayIndex));
+      }
       if (bar) bar.style.display = 'flex';
     } else {
       exitReplayMode();
@@ -6828,7 +7901,17 @@
   }
 
   function replayStepForward() {
-    if (!state.replayMode || state.replayIndex >= state.allReplayCandles.length) return;
+    if (!state.replayMode) return;
+    const isTv = Boolean(activeChartAdapter && activeChartAdapter.ownsData);
+    if (isTv && activeChartAdapter.datafeed && typeof activeChartAdapter.datafeed.stepReplay === 'function') {
+      const res = window.SikhoTvChart ? window.SikhoTvChart.resolveInterval(state.activeTimeframe || '5m') : '5';
+      activeChartAdapter.datafeed.stepReplay(res, 1);
+      if (activeChartAdapter.chart && typeof activeChartAdapter.chart.resetData === 'function') {
+        activeChartAdapter.chart.resetData();
+      }
+      return;
+    }
+    if (state.replayIndex >= state.allReplayCandles.length) return;
     state.replayIndex++;
     candleSeries.setData(state.allReplayCandles.slice(0, state.replayIndex));
     const last = state.allReplayCandles[state.replayIndex - 1];
@@ -6837,7 +7920,16 @@
   }
 
   function replayStepBackward() {
-    if (!state.replayMode || state.replayIndex <= 5) return;
+    if (!state.replayMode) return;
+    const isTv = Boolean(activeChartAdapter && activeChartAdapter.ownsData);
+    if (isTv && typeof activeChartAdapter.startReplay === 'function') {
+      const tfSec = window.SikhoTvDatafeed ? window.SikhoTvDatafeed.timeframeSeconds(state.activeTimeframe || '5m') : 300;
+      const cur = Number(state.replayCursorSec || Math.floor(Date.now() / 1000) - tfSec * 30);
+      state.replayCursorSec = Math.max(tfSec, cur - tfSec);
+      activeChartAdapter.startReplay(state.replayCursorSec);
+      return;
+    }
+    if (state.replayIndex <= 5) return;
     state.replayIndex--;
     candleSeries.setData(state.allReplayCandles.slice(0, state.replayIndex));
     const last = state.allReplayCandles[state.replayIndex - 1];
@@ -6855,7 +7947,7 @@
       state.replayPlaying = true;
       if (btn) btn.textContent = '⏸ Pause';
       state.replayTimer = setInterval(() => {
-        if (state.replayIndex >= state.allReplayCandles.length) {
+        if (!activeChartAdapter?.ownsData && state.replayIndex >= state.allReplayCandles.length) {
           replayTogglePlay();
           return;
         }
@@ -6870,6 +7962,10 @@
     state.replayMode = false;
     const bar = document.getElementById('chart-replay-bar');
     if (bar) bar.style.display = 'none';
+    if (activeChartAdapter && activeChartAdapter.ownsData && typeof activeChartAdapter.stopReplay === 'function') {
+      activeChartAdapter.stopReplay();
+      return;
+    }
     if (candleSeries && state.candles.length > 0) {
       candleSeries.setData(state.candles);
     }
@@ -7551,6 +8647,24 @@
     const confirmBar = document.getElementById('chart-protection-confirm-bar');
     if (!layer) return;
 
+    const tvAdp = typeof getActiveChartAdapter === 'function' ? getActiveChartAdapter() : (typeof window !== 'undefined' ? window.activeChartAdapter : null);
+    if (tvAdp && tvAdp.ownsData && typeof tvAdp.syncTradingLines === 'function') {
+      const gidTv = state.activeInstrument?.globalId;
+      const openPos = gidTv
+        ? (state.positionsData?.positions || []).filter((p) => p.globalInstrumentId === gidTv && Number(p.quantity) !== 0)
+        : [];
+      const pendingOrds = gidTv
+        ? (state.orders || []).filter((o) => o.globalInstrumentId === gidTv && (o.status === 'PENDING' || o.status === 'TRIGGERED'))
+        : [];
+      tvAdp.syncTradingLines({
+        positions: openPos,
+        pendingOrders: pendingOrds,
+        onEditProtection: (pos) => {
+          if (pos && pos.id) openProtectionModal(pos.id);
+        },
+      });
+    }
+
     if (!state.chartOpen || !state.activeInstrument || !tvChart || !candleSeries || !state.candles.length) {
       layer.innerHTML = '';
       if (confirmBar) confirmBar.style.display = 'none';
@@ -8162,7 +9276,6 @@
     saveIndicatorParams,
     resetIndicatorParamsToDefault,
     toggleIndicatorFavorite,
-    toggleChartEngineRollback,
     selectLeftDrawingTool,
     openDrawingsModal,
     selectDrawingTool,
@@ -8250,11 +9363,38 @@
     showSanitizedDiagnostics,
     checkAppVersionPolicy,
     updatePrivacyOptionsVisibility,
+    openExternalLink,
+    formatMarketDataWording,
+    updateMarketDataLabels,
+    fetchAppConfig,
+    formatDataModeChipText,
+    renderDataModeAndBrokerUI,
+    onDataModeChipClick,
+    openBrokerConnectModal,
+    closeBrokerConnectModal,
+    switchDataMode,
+    connectBroker,
+    selectBrokerChoice,
+    continueSelectedBroker,
+    openAngelOneSmartApiForm,
+    submitAngelOneSmartApiLogin,
+    openByoWizard,
+    closeByoWizard,
+    copyByoRedirectUri,
+    submitByoWizard,
+    deleteByoApp,
+    disconnectBroker,
+    handleBrokerExpiredEvent,
+    onReferralLinkClick,
+    watchRewardedAdForAdFree,
+    isRewardedAdFeatureVisible,
+    renderRewardedAdUI,
     _state: state,
   };
 
   window.addEventListener('DOMContentLoaded', () => {
     applyTheme(getThemePreference(), false);
+    syncNativeAdFreeWindow();
     window.addEventListener('online', () => { updateAppStatusBanner(); retryConnectivityNow(); });
     window.addEventListener('offline', () => { updateAppStatusBanner(); });
     try {
@@ -8274,7 +9414,7 @@
     });
     checkAppVersionPolicy('app_launch');
     updatePrivacyOptionsVisibility();
-    probeAndSelectServer();
+    probeAndSelectServer().finally(() => { refreshFeedHealth(); });
     const saved = readSessionSecure();
     if (saved && saved.token && saved.user) {
       completeAuthenticatedSession(saved.token, saved.user, saved.account);

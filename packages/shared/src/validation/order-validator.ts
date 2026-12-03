@@ -1,6 +1,7 @@
 import { InstrumentMetadata } from '../models/instrument.js';
 import { PlaceOrderRequest } from '../models/order.js';
 import { Money, Paise } from '../models/money.js';
+import { calculateLegCharges, detectSegmentAndExchange } from '../finance/charges-calculator.js';
 
 export interface ValidationSuccess {
   isValid: true;
@@ -308,10 +309,23 @@ export class OrderValidator {
 
     const requiredMarginPaise = Money.fromRupees(requiredMarginRupees);
 
-    // 7. Estimated Simulation Transaction Charges (STT 0.0125%, Exchange 0.0019%, GST 18%, Stamp Duty 0.002%)
-    // Total approx 0.02% of turnover
-    const estimatedChargesRupees = Math.max(20, contractValueRupees * 0.0002);
-    const estimatedChargesPaise = Money.fromRupees(estimatedChargesRupees);
+    // 7. Statutory Indian Brokerage & Tax Engine
+    const { segment, exchange } = detectSegmentAndExchange({
+      symbol: instrument.symbol,
+      globalInstrumentId: instrument.globalId,
+      instrumentType: instrument.instrumentType,
+      exchange: instrument.exchange,
+      productType,
+    });
+    const legCharges = calculateLegCharges({
+      segment,
+      exchange,
+      side: request.side,
+      price: effectivePrice,
+      quantity: request.quantity,
+      quoteRatio,
+    });
+    const estimatedChargesPaise = Money.fromRupees(legCharges.totalCharges);
 
     if (!isRiskReducingExit && availableBalancePaise < requiredMarginPaise + estimatedChargesPaise) {
       return {

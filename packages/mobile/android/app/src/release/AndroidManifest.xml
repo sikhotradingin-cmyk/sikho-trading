@@ -1,0 +1,31 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!--
+      Release manifest with push disabled (ENABLE_FCM=false, the default).
+
+      The firebase-messaging AAR declares POST_NOTIFICATIONS, FirebaseMessagingService and
+      FirebaseInstanceIdReceiver in its own AndroidManifest. Leaving those in place would make the
+      Play data-safety declaration claim a notification capability this build never uses, so they
+      are removed explicitly here rather than merely "not added".
+
+      build.gradle swaps in AndroidManifest-fcm.xml when -PenableFcm=true / ENABLE_FCM=true.
+    -->
+
+    <uses-permission
+        android:name="android.permission.POST_NOTIFICATIONS"
+        tools:node="remove" />
+
+    <application>
+        <service
+            android:name="com.google.firebase.messaging.FirebaseMessagingService"
+            tools:node="remove" />
+        <receiver
+            android:name="com.google.firebase.iid.FirebaseInstanceIdReceiver"
+            tools:node="remove" />
+        <!-- Our own receiver subclass is only declared when push is enabled. -->
+        <service
+            android:name=".SikhoFirebaseMessagingService"
+            tools:node="remove" />
+    </application>
+</manifest>

@@ -96,10 +96,17 @@ export const OrdersPositionsScreen: React.FC = () => {
   };
 
   const renderOrder = ({ item }: { item: SimulatedOrder }) => {
+    const isBuy = item.side === 'BUY';
+    const isExecuted = item.status === 'EXECUTED';
+    const fillPrice = item.executedPrice ? `₹${item.executedPrice.toFixed(2)}` : (item.requestedPrice ? `₹${item.requestedPrice.toFixed(2)}` : 'MKT');
+    const buyPriceDisplay = isBuy ? fillPrice : '—';
+    const sellPriceDisplay = isBuy ? (isExecuted ? '— (Open)' : '—') : fillPrice;
+    const timeDisplay = new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
     return (
       <View style={styles.card}>
         <View style={styles.cardHeader}>
-          <Text style={styles.cardTitle}>{item.globalInstrumentId.split(':')[1]}</Text>
+          <Text style={styles.cardTitle}>{item.globalInstrumentId.split(':')[1] || item.globalInstrumentId}</Text>
           <Text
             style={[
               styles.statusBadge,
@@ -113,13 +120,24 @@ export const OrdersPositionsScreen: React.FC = () => {
             {item.status}
           </Text>
         </View>
-        <Text style={styles.orderSub}>
-          {item.side} {item.quantity} Qty • Type: {item.orderType}
-        </Text>
-        <Text style={styles.orderSub}>
-          Executed: ₹{item.executedPrice?.toFixed(2) || '---'} • Charges: ₹
-          {Money.toRupees(BigInt(item.estimatedChargesPaise)).toFixed(2)}
-        </Text>
+        <View style={styles.orderPriceRow}>
+          <View style={styles.orderPriceCol}>
+            <Text style={styles.orderPriceLabel}>Buy Price</Text>
+            <Text style={[styles.orderPriceVal, isBuy && styles.textGreen]}>{buyPriceDisplay}</Text>
+          </View>
+          <View style={styles.orderPriceCol}>
+            <Text style={styles.orderPriceLabel}>Sell Price</Text>
+            <Text style={[styles.orderPriceVal, !isBuy ? styles.textRed : (isExecuted ? styles.textAmber : undefined)]}>
+              {sellPriceDisplay}
+            </Text>
+          </View>
+        </View>
+        <View style={styles.orderMetaRow}>
+          <Text style={styles.orderSub}>
+            {item.side} • {item.quantity} units • {item.orderType}
+          </Text>
+          <Text style={styles.orderTimeText}>{timeDisplay}</Text>
+        </View>
       </View>
     );
   };
@@ -248,4 +266,18 @@ const styles = StyleSheet.create({
   sqOffText: { color: '#ffffff', fontSize: 11, fontWeight: '700' },
   orderSub: { color: '#94a3b8', fontSize: 11, marginTop: 2 },
   emptyText: { color: '#64748b', textAlign: 'center', marginTop: 30 },
+  orderPriceRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    backgroundColor: '#0f172a',
+    borderRadius: 6,
+    padding: 8,
+    marginVertical: 6,
+  },
+  orderPriceCol: { flex: 1 },
+  orderPriceLabel: { color: '#94a3b8', fontSize: 10, textTransform: 'uppercase' },
+  orderPriceVal: { color: '#f8fafc', fontSize: 13, fontWeight: '700', marginTop: 2 },
+  orderMetaRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 },
+  orderTimeText: { color: '#64748b', fontSize: 10 },
+  textAmber: { color: '#f59e0b' },
 });

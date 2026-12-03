@@ -103,3 +103,20 @@ SMARTAPI_TOTP_SECRET=
    * Market orders execute against Best Ask/Bid.
    * Stop-Loss orders handle gap-down/gap-up scenarios realistically by filling at the market tick price rather than an artificial trigger price.
    * OCO exit protection ensures that when a Stop-Loss triggers, its linked Target order is atomically cancelled.
+
+---
+
+## 5. Per-User Broker Connect (`LIVE_BROKER` Mode) & Explicit `ASSUMPTIONS`
+
+Sikho Trading defaults to **`PRACTICE` mode** (simulated prices via `DeterministicProvider`, `ALLOW_SHARED_LIVE_FEED=false`). Users may optionally connect **their own** broker account (`BROKER_CONNECT_ENABLED=true`) for read-only live market data while all orders remain 100% virtual.
+
+* **Upstox (`BROKER_UPSTOX_ENABLED`)** — Primary target for first certification. Uses the local BOD instrument master (`packages/backend/data/upstox_bod_master.json.gz`) for ISIN-based equity keys (`NSE_EQ|INE...`), indices, F&O, and MCX, plus MarketDataFeedV3 protobuf decoding.
+* **Fyers (`BROKER_FYERS_ENABLED=false`)** — **Kept OFF intentionally** until official Fyers v3 developer docs & live sandbox testing verify the hostnames, WebSocket binary/JSON frame schema, and field names.
+* **Angel One** — Shown as `"Coming soon"` only (`AngelOneProvider` is a non-network stub).
+
+### Explicit `ASSUMPTIONS` (Unverified Against Live Broker Consoles)
+1. **Fyers v3 endpoints & feed frame format** (`api-t1.fyers.in`, `socket.fyers.in`, `auth_code`/`appIdHash` payload shape, tick field names `ltp`/`ch`/`vol_traded_today`) are **UNVERIFIED** against live Fyers accounts — `BROKER_FYERS_ENABLED` stays `false` until certified.
+2. **Upstox daily token expiry**: When `/v2/login/authorization/token` or `/v2/user/profile` omits `expires_at` / `expires_in`, the backend computes the next **`03:30:00 IST`** timestamp as `expiresAt` AND enforces immediate runtime expiry on HTTP `401`/`403` or WS close codes `1008`/`4001`/`4401`.
+3. **Upstox OAuth scope**: Requests `scope=market_data` only (read-only). Confirm in the live Upstox Developer App Console whether `scope=market_data` is accepted or omitted for read-only apps.
+4. **Concurrent session cap**: `MAX_BROKER_SESSIONS=100` per process is sized for Render Starter (`512 MB RAM`). Live RSS must be measured under real connections before raising.
+5. **See [`docs/PROJECT_CONTEXT.md`](docs/PROJECT_CONTEXT.md)** and [`docs/render-env.md`](docs/render-env.md) for the full business model, compliance guardrails, and environment variable checklist.

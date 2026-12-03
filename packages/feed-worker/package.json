@@ -1,0 +1,22 @@
+{
+  "name": "@trading/feed-worker",
+  "version": "1.0.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:test": "tsc -p tsconfig.test.json",
+    "start": "node dist/index.js",
+    "test": "npm run build:test && node --test dist/**/*.test.js",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit"
+  },
+  "dependencies": {
+    "@trading/shared": "*",
+    "@trading/shared-db": "*",
+    "@types/node": "^22.8.7",
+    "dotenv": "^16.4.5"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}

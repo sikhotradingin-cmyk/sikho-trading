@@ -10,6 +10,7 @@ class AdsQaConfigurationTest {
         assertEquals("ca-app-pub-3940256099942544/9214589741", BuildConfig.BANNER_AD_UNIT_ID)
         assertEquals("ca-app-pub-3940256099942544/1033173712", BuildConfig.INTERSTITIAL_AD_UNIT_ID)
         assertEquals("ca-app-pub-3940256099942544/9257395921", BuildConfig.APP_OPEN_AD_UNIT_ID)
+        assertEquals("ca-app-pub-3940256099942544/5224354917", BuildConfig.REWARDED_AD_UNIT_ID)
     }
 
     @Test fun qaIsDistinctFromDistributedRelease() {

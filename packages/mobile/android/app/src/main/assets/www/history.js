@@ -61,6 +61,12 @@
     const isNetPos=Number(t.netPaise)>=0;
     const relatedIds=[...(t.entryOrderIds||[]),t.exitOrderId].filter(Boolean);
 
+    const isLong = (t.side || 'LONG').toUpperCase() === 'LONG';
+    const buyPrice = isLong ? t.entryPrice : t.exitPrice;
+    const sellPrice = isLong ? t.exitPrice : t.entryPrice;
+    const chargesINR = Number(t.chargesPaise) ? Number(t.chargesPaise) / 100 : 0;
+    const breakevenPts = (t.quantity > 0 && chargesINR > 0) ? (chargesINR / t.quantity).toFixed(2) : '—';
+
     return `<article class="history-card">
       <div class="history-card-top">
         <div class="history-card-heading">
@@ -70,21 +76,34 @@
         <span class="history-net ${isNetPos?'is-pos':'is-neg'}">${money(t.netPaise)}</span>
       </div>
       ${subParts ? `<div class="history-card-sub">${esc(subParts)}</div>` : ''}
+      <div class="trade-price-grid">
+        <div class="order-price-col">
+          <span class="order-price-label">Buy Price</span>
+          <span class="order-price-num is-buy">${price(buyPrice)}</span>
+        </div>
+        <div class="order-price-col">
+          <span class="order-price-label">Sell Price</span>
+          <span class="order-price-num is-sell">${price(sellPrice)}</span>
+        </div>
+      </div>
       <div class="history-card-summary-line">
         <span class="history-side-tag is-${esc(t.side).toLowerCase()}">${esc(t.side)}</span>
         <span>${esc(t.quantity)} units</span>
-        <span>Entry ${price(t.entryPrice)} → Exit ${price(t.exitPrice)}</span>
+        <span class="trade-pnl-chip">Gross ${money(t.grossPaise)}</span>
         <span class="history-time">${date(t.exitTimestamp)}</span>
       </div>
       <details class="history-card-details">
         <summary class="btn-card-details">Details</summary>
         <div class="history-details-content">
           <dl>
+            <dt>Buy Price</dt><dd>${price(buyPrice)}</dd>
+            <dt>Sell Price</dt><dd>${price(sellPrice)}</dd>
             <dt>Entry</dt><dd>${price(t.entryPrice)} · ${date(t.entryTimestamp)}</dd>
             <dt>Exit</dt><dd>${price(t.exitPrice)} · ${date(t.exitTimestamp)}</dd>
             <dt>Gross P&L</dt><dd>${money(t.grossPaise)}</dd>
-            <dt>Allocated charges</dt><dd>${money(t.chargesPaise)}</dd>
+            <dt>Total Charges</dt><dd>${money(t.chargesPaise)}</dd>
             <dt>Net P&L</dt><dd class="${isNetPos?'is-pos':'is-neg'}">${money(t.netPaise)}</dd>
+            <dt>Breakeven Points</dt><dd>${breakevenPts !== '—' ? '₹' + breakevenPts + ' pts' : '—'}</dd>
           </dl>
           <p class="history-coverage-note">${esc(t.coverage==='COMPLETE'?'Actual fills · weighted average cost':'Historical entry cost unavailable; net result is not inferred.')}</p>
           ${relatedIds.length ? `<div class="history-order-links">${relatedIds.map(id=>`<button type="button" class="history-order-link" data-history-order="${esc(id)}">Order ${esc(id.slice(0,8))}…</button>`).join('')}</div>` : ''}
@@ -202,6 +221,19 @@
         const statusCls = 'status-' + (o.status || 'PENDING').toLowerCase();
         const priceDisplay = Number(o.price) > 0 ? price(o.price) : (Number(o.triggerPrice || o.trigger_price) > 0 ? 'Trig ' + price(o.triggerPrice || o.trigger_price) : 'MKT');
 
+        let buyPriceDisplay = '—';
+        let sellPriceDisplay = '—';
+        const execOrReqPrice = o.executedPrice || o.price;
+        const fillPriceStr = Number(execOrReqPrice) > 0 ? price(execOrReqPrice) : (Number(o.triggerPrice) > 0 ? 'Trig ' + price(o.triggerPrice) : 'MKT');
+
+        if (o.side === 'BUY') {
+          buyPriceDisplay = fillPriceStr;
+          sellPriceDisplay = o.status === 'EXECUTED' ? '— (Open)' : '—';
+        } else {
+          buyPriceDisplay = '—';
+          sellPriceDisplay = fillPriceStr;
+        }
+
         return `<article class="history-card order-card">
           <div class="history-card-top">
             <div class="history-card-heading">
@@ -212,6 +244,16 @@
             <span class="order-status-badge ${statusCls}">${esc(o.status)}</span>
           </div>
           ${subParts ? `<div class="history-card-sub">${esc(subParts)}</div>` : ''}
+          <div class="order-price-grid">
+            <div class="order-price-col">
+              <span class="order-price-label">Buy Price</span>
+              <span class="order-price-num ${o.side === 'BUY' ? 'is-buy' : ''}">${buyPriceDisplay}</span>
+            </div>
+            <div class="order-price-col">
+              <span class="order-price-label">Sell Price</span>
+              <span class="order-price-num ${o.side === 'SELL' ? 'is-sell' : (o.status === 'EXECUTED' && o.side === 'BUY' ? 'is-open' : '')}">${sellPriceDisplay}</span>
+            </div>
+          </div>
           <div class="order-core-row">
             <span class="order-side ${o.side === 'BUY' ? 'is-buy' : 'is-sell'}">${esc(o.side)}</span>
             <span class="order-qty">${o.quantity} units</span>
@@ -224,8 +266,11 @@
             <summary class="btn-card-details">Details</summary>
             <div class="order-details-content">
               <dl>
+                <dt>Buy Price</dt><dd>${buyPriceDisplay}</dd>
+                <dt>Sell Price</dt><dd>${sellPriceDisplay}</dd>
                 <dt>Filled / Pending</dt><dd>${o.filledQuantity ?? 0} / ${o.pendingQuantity ?? o.quantity}</dd>
                 ${o.executedPrice ? `<dt>Executed Price</dt><dd>${price(o.executedPrice)}</dd>` : ''}
+                ${o.estimatedChargesPaise ? `<dt>Estimated Charges</dt><dd>${money(o.estimatedChargesPaise)}</dd>` : ''}
                 <dt>Placed</dt><dd>${date(o.createdAt || o.created_at)}</dd>
                 ${o.updatedAt ? `<dt>Updated</dt><dd>${date(o.updatedAt || o.updated_at)}</dd>` : ''}
                 ${o.executedAt ? `<dt>Executed</dt><dd>${date(o.executedAt || o.executed_at)}</dd>` : ''}

@@ -133,16 +133,16 @@ test('States 14, 24 & 25: Journal drafts and onboarding progress are scoped per 
 
   assert.equal(c.getJournalDraftKey(), 'sikho_journal_draft_user-A');
   c.renderOnboardingCard();
-  assert.match(slot.innerHTML, /Welcome, Arbaz!/);
+  assert.match(slot.innerHTML, /Get started · Hi Arbaz/);
 
-  c.markOnboardingStep('chart');
-  c.markOnboardingStep('watchlist');
-  c.markOnboardingStep('trade');
-  assert.match(slot.innerHTML, /All 3 setup steps complete!/);
+  state.orders = [{ id: 'ord-1' }];
+  c.renderOnboardingCard();
+  assert.equal(slot.innerHTML, '');
 
   // Switch to User B -> clean independent draft key and fresh onboarding
   state.user = { userId: 'user-B', name: 'Priya' };
+  state.orders = [];
   assert.equal(c.getJournalDraftKey(), 'sikho_journal_draft_user-B');
   c.renderOnboardingCard();
-  assert.match(slot.innerHTML, /Welcome, Priya!/);
+  assert.match(slot.innerHTML, /Get started · Hi Priya/);
 });

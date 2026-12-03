@@ -37,7 +37,7 @@ const DEFAULT_POLICY: AppVersionPolicy = {
   minimumSupportedVersionCode: 35,
   latestVersionName: 'v1.0.1',
   updateMessage: 'A mandatory update is required to continue trading securely.',
-  releaseNotes: '• Professional KLineChart v10 integration with decoupled adapter\n• Technical indicator library with custom session VWAP and ATR\n• Vector drawing workspace with measurement and risk/reward overlays\n• Draggable on-chart TP/SL protection lines with real-time P&L',
+  releaseNotes: '• TradingView Advanced Charts integration with multi-timeframe indicators\n• Technical indicator library with custom session VWAP and ATR\n• Vector drawing workspace with measurement and risk/reward overlays\n• Draggable on-chart TP/SL protection lines with real-time P&L',
   playStoreUrl: 'https://play.google.com/store/apps/details?id=com.indianpapertrading',
   isActive: true,
   updatedAt: 1732665600000,

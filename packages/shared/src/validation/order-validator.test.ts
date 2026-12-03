@@ -17,7 +17,7 @@ describe('OrderValidator', () => {
     isTradable: true,
     lotSize: 25, // Dynamically set from metadata
     tickSize: 0.05,
-    expiry: '2026-11-26',
+    expiry: '2026-12-31',
     isSimulatedFixture: true,
   };
 

@@ -96,9 +96,10 @@ test('DEFECT D: Markets Virtual Available & Horizontal Scroll Overflow Guard', (
   assert.ok(css.includes('max-width: 100vw;'), 'Viewport width clamped to prevent full-page overflow');
 });
 
-test('BUILD & VERSIONING: VersionCode 38 and Clean Manifest Alignment', () => {
+test('BUILD & VERSIONING: VersionCode >= 40 and Clean Manifest Alignment', () => {
   const gradle = fs.readFileSync(path.resolve(__dirname, '../android/app/build.gradle'), 'utf8');
-  const vcMatch = gradle.match(/versionCode\s+(\d+)/);
-  assert.ok(vcMatch && parseInt(vcMatch[1], 10) === 38, 'build.gradle must have versionCode 38');
-  assert.ok(html.includes('Build 38'), 'index.html displays Build 38');
+  const vcMatch = gradle.match(/versionCode\s*=?\s*\(?.*?["'](\d+)["']\)?|versionCode\s+(\d+)/);
+  const vc = Number(vcMatch?.[1] || vcMatch?.[2] || 0);
+  assert.ok(vc >= 40, `build.gradle default versionCode must be >= 40 (got ${vc})`);
+  assert.ok(html.includes(`Build ${vc}`), `index.html displays Build ${vc}`);
 });

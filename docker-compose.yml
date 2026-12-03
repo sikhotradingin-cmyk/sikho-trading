@@ -1,0 +1,174 @@
+services:
+  # ============================================================================
+  # 1. SPECIALIZED POLYGLOT DATABASES
+  # ============================================================================
+
+  # PostgreSQL: Financial Core, Orders, Positions, Double-Entry Ledger, 30-Day Partitions
+  postgres:
+    image: postgres:16-alpine
+    container_name: sikho-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tradingzone}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tradingzone_secure_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-tradingzone}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tradingzone} -d ${POSTGRES_DB:-tradingzone}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis: Real-Time Ticks, Forming Candles, Pub/Sub, Hot Cache & Subscriptions
+  redis:
+    image: redis:7-alpine
+    container_name: sikho-redis
+    restart: always
+    command: redis-server --appendonly yes --maxmemory 2gb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # MongoDB: Flexible Documents, Drawings, Watchlists, Price Alerts & Candle Archives
+  mongodb:
+    image: mongo:7.0
+    container_name: sikho-mongodb
+    restart: always
+    environment:
+      MONGO_INITDB_DATABASE: sikho_trading
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+      - ./docker/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # MySQL: sikhotrading.in Web Platform, Global User Directory, Courses & Referrals
+  mysql:
+    image: mysql:8.0
+    container_name: sikho-mysql
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_secure_password}
+      MYSQL_DATABASE: sikho_trading_web
+      MYSQL_USER: ${MYSQL_USER:-sikho_web}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-web_secure_pass}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-root_secure_password}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================================================
+  # 2. DECOUPLED APPLICATION MICROSERVICES
+  # ============================================================================
+
+  # Feed Worker: Market Data Ingestion, Upstox/SmartAPI Multi-Socket Pool & Pub/Sub
+  feed-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+    container_name: sikho-feed-worker
+    restart: always
+    command: ["node", "packages/feed-worker/dist/index.js"]
+    environment:
+      NODE_ENV: production
+      REDIS_URL: redis://redis:6379
+      MONGODB_URI: mongodb://mongodb:27017/sikho_trading
+      MARKET_DATA_PROVIDER: ${MARKET_DATA_PROVIDER:-DEMO}
+      UPSTOX_ANALYTICS_TOKEN: ${UPSTOX_ANALYTICS_TOKEN}
+      SMARTAPI_API_KEY: ${SMARTAPI_API_KEY}
+      SMARTAPI_CLIENT_CODE: ${SMARTAPI_CLIENT_CODE}
+      SMARTAPI_PASSWORD: ${SMARTAPI_PASSWORD}
+      SMARTAPI_TOTP_SECRET: ${SMARTAPI_TOTP_SECRET}
+    depends_on:
+      redis:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+
+  # WebSocket Gateway: Lightweight Horizontal Sockets (10,000+ Sockets Per Node)
+  ws-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+    restart: always
+    command: ["node", "packages/ws-gateway/dist/index.js"]
+    environment:
+      NODE_ENV: production
+      WS_GATEWAY_PORT: 4001
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-production-secure-jwt-secret-key-100k}
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # Core Backend REST API: Stateless Financial Engine, Auth, Portfolio, sikhotrading.in
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+    container_name: sikho-backend-api
+    restart: always
+    command: ["node", "packages/backend/dist/server.js"]
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://${POSTGRES_USER:-tradingzone}:${POSTGRES_PASSWORD:-tradingzone_secure_pass}@postgres:5432/${POSTGRES_DB:-tradingzone}
+      REDIS_URL: redis://redis:6379
+      MONGODB_URI: mongodb://mongodb:27017/sikho_trading
+      MYSQL_URL: mysql://${MYSQL_USER:-sikho_web}:${MYSQL_PASSWORD:-web_secure_pass}@mysql:3306/sikho_trading_web
+      JWT_SECRET: ${JWT_SECRET:-production-secure-jwt-secret-key-100k}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
+      CORS_ORIGIN: "https://sikhotrading.in,https://www.sikhotrading.in,https://app.sikhotrading.in,capacitor://localhost,http://localhost"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+
+  # Nginx Reverse Proxy: SSL Termination, /ws Sticky Routing, /api Load Balancing
+  nginx:
+    image: nginx:alpine
+    container_name: sikho-nginx
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - backend
+      - ws-gateway
+
+volumes:
+  postgres_data:
+  redis_data:
+  mongo_data:
+  mysql_data:

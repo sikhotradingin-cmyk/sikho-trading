@@ -22,7 +22,7 @@ test('all requested issuer logos are bundled, authenticated by source/hash, and 
   assert.match(api.resolveInstrumentSvgUri({symbol:'BAJAJFINSV',instrumentType:'EQUITY_STOCK'},40), /^data:/);
 });
 test('shared locked rows expose identity and one upgrade affordance without price nodes', () => {
-  const c = vm.createContext({window:{},document:{addEventListener(){},querySelectorAll:()=>[]},MutationObserver:class{observe(){}},WeakMap,clearTimeout,setTimeout});
+  const c = vm.createContext({window:{SUBSCRIPTIONS_ENABLED:true},document:{addEventListener(){},querySelectorAll:()=>[]},MutationObserver:class{observe(){}},WeakMap,clearTimeout,setTimeout});
   vm.runInContext(fs.readFileSync(path.join(assets,'ux.js'),'utf8'),c);
   const html=c.window.SikhoUX.row({symbol:'SBIN',name:'State Bank of India',globalId:'NSE:SBIN:3045',exchange:'NSE'},{restricted:true,avatar:'<img />',price:'SECRET PRICE'});
   assert.ok(!html.includes('SECRET PRICE'));
@@ -30,6 +30,9 @@ test('shared locked rows expose identity and one upgrade affordance without pric
   assert.equal((html.match(/Upgrade →/g)||[]).length,1);
   assert.ok(html.includes('inst-details-row'));
   assert.ok(c.window.SikhoUX.escape('<"injected">').includes('&lt;'));
+  c.window.SUBSCRIPTIONS_ENABLED = false;
+  const hiddenHtml = c.window.SikhoUX.row({symbol:'SBIN',name:'State Bank of India',globalId:'NSE:SBIN:3045',exchange:'NSE'},{restricted:true,avatar:'<img />',price:'SECRET PRICE'});
+  assert.ok(!hiddenHtml.includes('Upgrade →') && !hiddenHtml.includes('Premium'));
 });
 function apiHarness(fetch) {
   const source=fs.readFileSync(path.join(assets,'app.js'),'utf8');

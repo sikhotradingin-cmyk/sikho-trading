@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EmulatedPostgresDatabase } from '../db/database.js';
 import { PostgresRepository } from '../db/postgres-repository.js';
 import { SimulationEngine } from './simulation-engine.js';
-import { InstrumentMetadata, Money, PlaceOrderRequest, QuoteSnapshot } from '@trading/shared';
+import { InstrumentMetadata, Money, PlaceOrderRequest, QuoteSnapshot, calculateLegCharges } from '@trading/shared';
 
 describe('Simulated Execution Engine (PostgreSQL-backed)', () => {
   const niftyFuture: InstrumentMetadata = {
@@ -310,7 +310,14 @@ describe('Simulated Execution Engine (PostgreSQL-backed)', () => {
     };
 
     const entryMarginPaise = Money.fromRupees(77904.78); // 7,790,478 Paise
-    const entryChargesPaise = Money.fromRupees(311.62); // 31,162 Paise
+    const buyBreakdown = calculateLegCharges({
+      segment: 'FUTURES_EQUITY',
+      side: 'BUY',
+      price: 23970.8,
+      quantity: 65,
+      exchange: 'NSE',
+    });
+    const entryChargesPaise = Money.fromRupees(buyBreakdown.totalCharges); // 8,825 Paise (₹88.25)
 
     const buyRes = await simEngine.submitOrder(
       {
@@ -331,36 +338,40 @@ describe('Simulated Execution Engine (PostgreSQL-backed)', () => {
     assert.equal(buyRes.order.executedPrice, 23970.8);
 
     // Verify account after entry:
-    // Cash = 10,000,000 - 31,162 = 9,968,838 Paise (₹99,688.38)
+    // Cash = 10,000,000 - 8,825 = 9,991,175 Paise (₹99,911.75)
     // Locked Margin = 7,790,478 Paise (₹77,904.78)
-    // Available = 9,968,838 - 7,790,478 = 2,178,360 Paise (₹21,783.60)
+    // Available = 9,991,175 - 7,790,478 = 2,200,697 Paise (₹22,006.97)
     const accAfterBuy = (await repo.getAccount(acc.id))!;
-    assert.equal(accAfterBuy.cashBalancePaise, 9968838n);
+    assert.equal(accAfterBuy.cashBalancePaise, 9991175n);
     assert.equal(accAfterBuy.lockedMarginPaise, 7790478n);
-    assert.equal(accAfterBuy.availableBalancePaise, 2178360n);
+    assert.equal(accAfterBuy.availableBalancePaise, 2200697n);
 
     // Verify ledger after entry: INITIAL_GRANT + 1 SIMULATED_CHARGES entry
     const ledgerAfterBuy = await repo.getLedger(acc.id);
     const entryChargeEntries = ledgerAfterBuy.filter((e) => e.entryType === 'SIMULATED_CHARGES');
     assert.equal(entryChargeEntries.length, 1);
-    assert.equal(entryChargeEntries[0].amountPaise, -31162n);
-    assert.equal(entryChargeEntries[0].balanceAfterPaise, 9968838n);
+    assert.equal(entryChargeEntries[0].amountPaise, -entryChargesPaise);
+    assert.equal(entryChargeEntries[0].balanceAfterPaise, 9991175n);
     assert.equal(entryChargeEntries[0].referenceId, buyRes.order.id);
 
     // Now Square-Off at bid 23970.60 -> P&L = (23970.60 - 23970.80) * 65 = -₹13.00 (-1300 Paise)
-    // Exit charges = 31,162 Paise (₹311.62)
+    // Statutory Exit charges on SELL leg at 23970.60 = 36,924 Paise (₹369.24)
     const sqRes = await simEngine.squareOffPosition(acc.id, nifty65.globalId, quote, nifty65);
     assert.equal(sqRes.order.status, 'EXECUTED');
     assert.equal(sqRes.position?.quantity, 0);
 
     const accAfterExit = (await repo.getAccount(acc.id))!;
-    // Final Cash = 9,968,838 - 1,300 (P&L) - 31,162 (Exit Fee) = 9,936,376 Paise (₹99,363.76)
-    assert.equal(accAfterExit.cashBalancePaise, 9936376n);
+    // Final Cash = 9,991,175 - 1,300 (P&L) - 36,924 (Exit Fee) = 9,952,951 Paise (₹99,529.51)
+    assert.equal(accAfterExit.cashBalancePaise, 9952951n);
     assert.equal(accAfterExit.lockedMarginPaise, 0n);
-    assert.equal(accAfterExit.availableBalancePaise, 9936376n);
+    assert.equal(accAfterExit.availableBalancePaise, 9952951n);
 
     const ledgerAfterExit = await repo.getLedger(acc.id);
     const allChargeEntries = ledgerAfterExit.filter((e) => e.entryType === 'SIMULATED_CHARGES');
     assert.equal(allChargeEntries.length, 2); // 1 for entry order, 1 for exit order
+    const entryCharge = allChargeEntries.find((e) => e.referenceId === buyRes.order.id);
+    const exitCharge = allChargeEntries.find((e) => e.referenceId === sqRes.order.id);
+    assert.equal(entryCharge?.amountPaise, -8825n);
+    assert.equal(exitCharge?.amountPaise, -36924n);
   });
 });

@@ -11,6 +11,8 @@ import {
   SimulatedOrder,
   SimulatedPosition,
   UpdatePositionProtectionRequest,
+  calculateLegCharges,
+  detectSegmentAndExchange,
   getExchangeSessionStatus,
   quoteFreshnessAgeMs,
 } from '@trading/shared';
@@ -53,6 +55,38 @@ export class SimulationEngine {
   private serialized<T>(fn:()=>Promise<T>):Promise<T>{const work=this.mutationQueue.then(fn,fn);this.mutationQueue=work.catch(()=>{});return work;}
   constructor(private repo: PostgresRepository) {}
 
+  private calculateOrderLegChargesPaise(
+    instrument: InstrumentMetadata | undefined,
+    side: OrderSide,
+    price: number,
+    quantity: number,
+    productType?: string
+  ): Paise {
+    if (!Number.isFinite(price) || price <= 0 || quantity <= 0) {
+      return 0n;
+    }
+    const detected = detectSegmentAndExchange({
+      symbol: instrument?.symbol,
+      globalInstrumentId: instrument?.globalId,
+      instrumentType: instrument?.instrumentType,
+      exchange: instrument?.exchange,
+      productType,
+    });
+    const quoteRatio =
+      instrument?.exchange === 'MCX' && instrument?.priceQuoteMultiplier
+        ? instrument.priceQuoteMultiplier / (instrument.lotSize || 1)
+        : 1;
+    const breakdown = calculateLegCharges({
+      segment: detected.segment,
+      side,
+      price,
+      quantity,
+      exchange: detected.exchange,
+      quoteRatio,
+    });
+    return Money.fromRupees(breakdown.totalCharges);
+  }
+
   /**
    * Submit and evaluate a simulated order with PostgreSQL persistence.
    */
@@ -88,6 +122,19 @@ export class SimulationEngine {
 
     const defaultProduct =
       request.productType || (_instrument.instrumentType === 'EQUITY_STOCK' ? 'INTRADAY' : 'MARGIN');
+
+    const effectivePrice = request.requestedPrice || request.triggerPrice || quote.ltp;
+    const computedChargesPaise = this.calculateOrderLegChargesPaise(
+      _instrument,
+      request.side,
+      effectivePrice,
+      request.quantity,
+      defaultProduct
+    );
+    const finalEstimatedChargesPaise =
+      estimatedChargesPaise !== undefined && estimatedChargesPaise !== null
+        ? estimatedChargesPaise
+        : computedChargesPaise;
 
     // 3. Stale, Closed-Market, or Unsuitable Quote Defense (5.0 seconds maximum allowable age; no live-feed fills when exchange is closed)
     const quoteAgeMs = quoteFreshnessAgeMs(quote);
@@ -142,7 +189,7 @@ export class SimulationEngine {
       targetPrice: request.targetPrice,
       status: 'PENDING',
       idempotencyKey: request.idempotencyKey,
-      estimatedChargesPaise,
+      estimatedChargesPaise: finalEstimatedChargesPaise,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -160,7 +207,7 @@ export class SimulationEngine {
     });
     this.pendingInstruments.set(order.id, _instrument);
     const acc = await this.repo.getAccount(request.accountId);
-    if (!acc || acc.availableBalancePaise < requiredMarginPaise + estimatedChargesPaise) {
+    if (!acc || acc.availableBalancePaise < requiredMarginPaise + finalEstimatedChargesPaise) {
       order.status = 'REJECTED';
       order.rejectionReason = 'ERR_INSUFFICIENT_MARGIN: Account cannot lock required margin and estimated charges.';
       order.updatedAt = Date.now();
@@ -275,16 +322,18 @@ export class SimulationEngine {
     if (exitQty <= 0) return [];
 
     const now = Date.now();
-    const quoteRatio =
-      instrument.exchange === 'MCX' && instrument.priceQuoteMultiplier
-        ? instrument.priceQuoteMultiplier / (instrument.lotSize || 1)
-        : 1;
     const spawned: SimulatedOrder[] = [];
     let slOrder: SimulatedOrder | undefined;
     let tpOrder: SimulatedOrder | undefined;
 
     if (stopLossPrice !== undefined && Number.isFinite(stopLossPrice) && stopLossPrice > 0) {
-      const estCharges = Money.fromRupees(Math.max(20, stopLossPrice * quoteRatio * exitQty * 0.0002));
+      const estCharges = this.calculateOrderLegChargesPaise(
+        instrument,
+        exitSide,
+        stopLossPrice,
+        exitQty,
+        position.productType
+      );
       slOrder = {
         id: randomUUID(),
         accountId: position.accountId,
@@ -310,7 +359,13 @@ export class SimulationEngine {
     }
 
     if (targetPrice !== undefined && Number.isFinite(targetPrice) && targetPrice > 0) {
-      const estCharges = Money.fromRupees(Math.max(20, targetPrice * quoteRatio * exitQty * 0.0002));
+      const estCharges = this.calculateOrderLegChargesPaise(
+        instrument,
+        exitSide,
+        targetPrice,
+        exitQty,
+        position.productType
+      );
       tpOrder = {
         id: randomUUID(),
         accountId: position.accountId,
@@ -393,12 +448,14 @@ export class SimulationEngine {
         }
       } else if (o.quantity !== expectedQty) {
         o.quantity = expectedQty;
-        const quoteRatio =
-          instrument?.exchange === 'MCX' && instrument?.priceQuoteMultiplier
-            ? instrument.priceQuoteMultiplier / (instrument.lotSize || 1)
-            : 1;
         const refPrice = o.triggerPrice || o.requestedPrice || position.averageEntryPrice;
-        o.estimatedChargesPaise = Money.fromRupees(Math.max(20, refPrice * quoteRatio * expectedQty * 0.0002));
+        o.estimatedChargesPaise = this.calculateOrderLegChargesPaise(
+          instrument,
+          o.side,
+          refPrice,
+          expectedQty,
+          o.productType || position.productType
+        );
         o.updatedAt = Date.now();
         await this.repo.updateOrder(o);
       }
@@ -518,6 +575,16 @@ export class SimulationEngine {
     order.executedPrice = fillPrice;
     order.executedAt = Date.now();
     order.updatedAt = Date.now();
+
+    if (!order.estimatedChargesPaise || order.estimatedChargesPaise === 0n) {
+      order.estimatedChargesPaise = this.calculateOrderLegChargesPaise(
+        instrument,
+        order.side,
+        fillPrice,
+        order.quantity,
+        order.productType
+      );
+    }
 
     const existingPositions = await this.repo.getPositions(order.accountId);
     let position = existingPositions.find((p) => p.globalInstrumentId === order.globalInstrumentId);
@@ -847,6 +914,15 @@ export class SimulationEngine {
     const side: OrderSide = position.quantity > 0 ? 'SELL' : 'BUY';
     const quantity = Math.abs(position.quantity);
 
+    const fillPrice = this.computeFillPrice(side, quote, 'MARKET', undefined, instrument?.tickSize);
+    const estCharges = this.calculateOrderLegChargesPaise(
+      instrument,
+      side,
+      fillPrice || quote.ltp,
+      quantity,
+      position.productType
+    );
+
     const closeOrder: SimulatedOrder = {
       id: randomUUID(),
       accountId,
@@ -857,12 +933,10 @@ export class SimulationEngine {
       quantity,
       status: 'PENDING',
       idempotencyKey: `sqoff-${Date.now()}-${randomUUID()}`,
-      estimatedChargesPaise: Money.fromRupees(Math.max(20, quote.ltp * quantity * 0.0002)),
+      estimatedChargesPaise: estCharges,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-
-    const fillPrice = this.computeFillPrice(side, quote, 'MARKET', undefined, instrument?.tickSize);
     const res = await this.executeFill(closeOrder, fillPrice, quote, 0n, instrument);
     await this.repo.saveOrder(res.order);
     if (res.position) {

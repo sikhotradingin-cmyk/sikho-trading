@@ -21,6 +21,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewAssetLoader
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
@@ -74,10 +75,44 @@ class MainActivity : AppCompatActivity() {
         const val REQUEST_CODE_IMMEDIATE_UPDATE = 5201
         const val REQUEST_CODE_NOTIFICATIONS = 5202
         @Volatile var activeInstance: MainActivity? = null
+
+        /**
+         * HTTPS origin that serves the bundled SPA out of `assets/www/`.
+         * Required because TradingView Advanced Charts will not initialise from `file://`.
+         */
+        const val APP_ASSETS_HOST = "appassets.androidplatform.net"
+        const val APP_ASSETS_ASSETS_PATH = "/assets/"
+        const val APP_ASSETS_WWW_PATH = "/assets/www/"
+
+        /**
+         * Hosts the WebView is allowed to hand off to the system browser.
+         *
+         * Only HTTPS is ever accepted, and the host must match this list exactly (no suffix
+         * matching), so `https://sikhotrading.in.evil.tld` cannot slip through. Broker domains are
+         * added here as integrations go live.
+         */
+        private val EXTERNAL_LINK_ALLOWED_HOSTS: Set<String> =
+            BrokerDeepLinkAndUrlPolicy.resolveAllowedHosts(BuildConfig.EXTRA_ALLOWED_LINK_HOSTS)
     }
+
+    @Volatile
+    private var pendingBrokerCallback: BrokerCallbackEvent? = null
 
     private var appUpdateManager: AppUpdateManager? = null
     private lateinit var webView: WebView
+
+    /**
+     * Serves the bundled SPA over "https://appassets.androidplatform.net/assets/www/".
+     *
+     * Built once per Activity. The AssetsPathHandler registered for "/assets/" maps a request
+     * path of "/assets/x" to the APK asset "x", and rejects ".." traversal and non-asset paths.
+     */
+    private val assetLoader: WebViewAssetLoader by lazy {
+        WebViewAssetLoader.Builder()
+            .setDomain(APP_ASSETS_HOST)
+            .addPathHandler(APP_ASSETS_ASSETS_PATH, WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+    }
     private lateinit var bannerContainer: FrameLayout
     private lateinit var appRoot: FrameLayout
     private lateinit var adMobManager: AdMobManager
@@ -140,27 +175,78 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var currentTrustedUrl: String = ""
 
+    /**
+     * Validates a link the WebView wants to hand to the system browser. HTTPS only, allowlisted
+     * host, no credentials in the authority and no port overrides.
+     */
+    private fun isAllowedExternalUrl(url: String?): Boolean {
+        return BrokerDeepLinkAndUrlPolicy.isAllowedExternalUrl(url, EXTERNAL_LINK_ALLOWED_HOSTS)
+    }
+
+    private fun handleIncomingBrokerIntent(intent: Intent?) {
+        val rawUri = intent?.dataString ?: return
+        val parsed = BrokerDeepLinkAndUrlPolicy.parseBrokerCallbackUri(rawUri) ?: return
+        Log.i("TradingzoneBroker", "Deep link callback received: broker=${parsed.broker} status=${parsed.status}")
+        pendingBrokerCallback = parsed
+        dispatchPendingBrokerCallbackIfReady()
+    }
+
+    private fun dispatchPendingBrokerCallbackIfReady() {
+        val event = pendingBrokerCallback ?: return
+        if (!::webView.isInitialized) return
+        if (currentTrustedUrl.isBlank() || !isPermittedUri(currentTrustedUrl)) return
+        pendingBrokerCallback = null
+        webView.post {
+            val safeBroker = JSONObject.quote(event.broker)
+            val safeStatus = JSONObject.quote(event.status)
+            val safeReason = JSONObject.quote(event.reason)
+            webView.evaluateJavascript(
+                "if (window.onBrokerOAuthCallback) window.onBrokerOAuthCallback($safeBroker, $safeStatus, $safeReason);",
+                null
+            )
+        }
+    }
+
+    /**
+     * The single origin the WebView is served from.
+     *
+     * TradingView Advanced Charts refuses to run from `file://` (its iframe + worker script
+     * loading requires a real HTTP origin), so `index.html` is now served by [WebViewAssetLoader]
+     * from `https://appassets.androidplatform.net/assets/www/`. The `file://` and bare-`file`
+     * forms are still accepted so an older build's cached entry point, and any asset referenced by
+     * a relative path that the loader rewrites, keep working.
+     */
     private fun isPermittedUri(uriString: String?): Boolean {
         if (uriString.isNullOrBlank()) return false
         return try {
             val uri = Uri.parse(uriString)
-            val scheme = uri.scheme?.lowercase() ?: return false
-            if (scheme == "file") {
-                val path = uri.path ?: return false
-                // Strict check: must reside inside /android_asset/www/ and have no host or query
-                (path == "/android_asset/www/index.html" || path.startsWith("/android_asset/www/")) &&
-                    uri.host.isNullOrEmpty() &&
-                    uri.query.isNullOrEmpty()
-            } else if (scheme == "https") {
-                val host = uri.host?.lowercase() ?: return false
-                host == "appassets.androidplatform.net"
-            } else {
-                false
+            when (uri.scheme?.lowercase()) {
+                "https" -> {
+                    val host = uri.host?.lowercase() ?: return false
+                    if (host != APP_ASSETS_HOST) return false
+                    // Only the www asset tree is reachable through this origin.
+                    val path = uri.path ?: return false
+                    if (!path.startsWith(APP_ASSETS_WWW_PATH)) return false
+                    // No traversal segments: the loader already rejects these, but a trusted-origin
+                    // check must not rely on a downstream component being correct.
+                    if (path.contains("..")) return false
+                    true
+                }
+                "file" -> {
+                    val path = uri.path ?: return false
+                    (path == "/android_asset/www/index.html" || path.startsWith("/android_asset/www/")) &&
+                        uri.host.isNullOrEmpty() &&
+                        uri.query.isNullOrEmpty()
+                }
+                else -> false
             }
         } catch (e: Exception) {
             false
         }
     }
+
+    /** Entry point URL served through [WebViewAssetLoader]. */
+    private fun appEntryUrl(): String = "https://$APP_ASSETS_HOST${APP_ASSETS_WWW_PATH}index.html"
 
     inner class TradingzoneNativeBridge(private val context: Context) {
         @Synchronized
@@ -647,12 +733,48 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
+        /**
+         * Universal external-link hand-off used by the Profile footer (website, TradingView
+         * attribution). Returns false when the host is not allowlisted so the JS layer can fall
+         * back or surface a message instead of silently doing nothing.
+         */
+        @JavascriptInterface
+        fun openAllowedLink(url: String): Boolean = openExternalUrl(url)
+
+        /** Exposed for the JS layer so link hosts stay defined in exactly one place. */
+        @JavascriptInterface
+        fun getAllowedLinkHosts(): String {
+            if (!verifyCallerIsTrusted()) return "[]"
+            return EXTERNAL_LINK_ALLOWED_HOSTS.joinToString(prefix = "[\"", separator = "\",\"", postfix = "\"]")
+        }
+
         @JavascriptInterface
         fun closeApp() {
             if (!verifyCallerIsTrusted()) return
             runOnUiThread {
                 finishAffinity()
             }
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String): Boolean {
+            if (!verifyCallerIsTrusted()) return false
+            if (!isAllowedExternalUrl(url)) {
+                Log.w("TradingzoneBridge", "Rejected external URL outside allowlist: ${url.take(120)}")
+                return false
+            }
+            val trimmed = url.trim()
+            runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    Log.w("TradingzoneBridge", "Failed to open external URL $trimmed: ${e.message}")
+                }
+            }
+            return true
         }
 
         @JavascriptInterface
@@ -677,6 +799,41 @@ class MainActivity : AppCompatActivity() {
         fun reloadTestAds(): Boolean {
             if (!BuildConfig.DEBUG || !verifyCallerIsTrusted()) return false
             return if (::adMobManager.isInitialized) adMobManager.reloadTestAds() else false
+        }
+
+        @JavascriptInterface
+        fun isRewardedAdConfigured(): Boolean {
+            if (!verifyCallerIsTrusted()) return false
+            return if (::adMobManager.isInitialized) {
+                adMobManager.isRewardedAdConfigured()
+            } else {
+                BuildConfig.REWARDED_AD_UNIT_ID.isNotBlank()
+            }
+        }
+
+        @JavascriptInterface
+        fun showRewardedAd(callbackId: String) {
+            if (!verifyCallerIsTrusted()) return
+            val safeCb = callbackId.trim().take(64)
+            runOnUiThread {
+                if (!::adMobManager.isInitialized) {
+                    sendRewardedAdResult(safeCb, false, "ADMOB_NOT_INITIALIZED")
+                    return@runOnUiThread
+                }
+                adMobManager.showRewardedAd { rewarded, errorMsg ->
+                    sendRewardedAdResult(safeCb, rewarded, errorMsg)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun setAdFreeUntil(epochMs: Long) {
+            if (!verifyCallerIsTrusted()) return
+            runOnUiThread {
+                if (::adMobManager.isInitialized) {
+                    adMobManager.setAdFreeUntil(epochMs)
+                }
+            }
         }
 
         @JavascriptInterface
@@ -713,6 +870,18 @@ class MainActivity : AppCompatActivity() {
     // Google Sign-In result handling (outer Activity scope so the suspend flow and the
     // WebView callback share one implementation)
     // =========================================================================
+
+    private fun sendRewardedAdResult(callbackId: String, rewarded: Boolean, errorMsg: String?) {
+        if (!::webView.isInitialized) return
+        webView.post {
+            val safeCb = JSONObject.quote(callbackId)
+            val safeErr = JSONObject.quote(errorMsg ?: "")
+            webView.evaluateJavascript(
+                "if (window.onRewardedAdResult) window.onRewardedAdResult($safeCb, $rewarded, $safeErr);",
+                null
+            )
+        }
+    }
 
     private fun playServicesVersionName(): String = try {
         packageManager.getPackageInfo("com.google.android.gms", 0).versionName ?: "UNKNOWN"
@@ -863,9 +1032,11 @@ class MainActivity : AppCompatActivity() {
         } catch (t: Throwable) {
             Log.w("TradingzoneUpdate", "AppUpdateManager initialization failed: ${t.message}")
         }
-        SikhoFirebaseMessagingService.createNotificationChannels(this)
-        requestNotificationPermissionIfRequired()
-        fetchFcmTokenSafely()
+        if (BuildConfig.ENABLE_FCM) {
+            SikhoFirebaseMessagingService.createNotificationChannels(this)
+            requestNotificationPermissionIfRequired()
+            fetchFcmTokenSafely()
+        }
 
         credentialManager = CredentialManager.create(this)
         // Inspect only isolated/debug builds through Chrome DevTools; release stays disabled.
@@ -894,11 +1065,21 @@ class MainActivity : AppCompatActivity() {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                allowFileAccess = true
-                allowContentAccess = true
+                // The SPA is served from https://appassets.androidplatform.net, so the WebView no
+                // longer needs to open file:// URLs. Leaving file access on in a WebView that
+                // renders broker-supplied strings is unnecessary reach. Debug keeps it so the
+                // legacy entry point can still be opened manually during development.
+                allowFileAccess = BuildConfig.DEBUG
+                allowFileAccessFromFileURLs = false
+                allowUniversalAccessFromFileURLs = false
+                allowContentAccess = false
                 @Suppress("DEPRECATION")
                 databaseEnabled = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                mixedContentMode = if (BuildConfig.DEBUG) {
+                    WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                } else {
+                    WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                }
                 cacheMode = WebSettings.LOAD_DEFAULT
                 useWideViewPort = true
                 loadWithOverviewMode = true
@@ -922,6 +1103,7 @@ class MainActivity : AppCompatActivity() {
                     // Confirm verified main-frame navigation with exact permitted URI
                     if (view != null && url != null && view.url == url && isPermittedUri(url)) {
                         currentTrustedUrl = url
+                        dispatchPendingBrokerCallbackIfReady()
                     } else {
                         currentTrustedUrl = ""
                     }
@@ -953,17 +1135,43 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val reqUrl = request?.url?.toString()
+
                     // Block remote frames or iframes requesting untrusted endpoints
                     if (request != null && !request.isForMainFrame) {
                         val dest = request.requestHeaders?.get("Sec-Fetch-Dest") ?: ""
                         if (dest.equals("iframe", ignoreCase = true) || dest.equals("frame", ignoreCase = true)) {
-                            val reqUrl = request.url?.toString()
                             if (!isPermittedUri(reqUrl)) {
                                 Log.w("TradingzoneWebView", "Blocked untrusted iframe request: $reqUrl")
                                 return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", null, null)
                             }
                         }
                     }
+
+                    // Serve the www asset tree from the APK over the appassets origin. Advanced
+                    // Charts needs a real HTTP origin: its iframe, its dynamically imported
+                    // bundle chunks and its Web Worker all fail under a file:// URL, so this
+                    // handler is what makes the library work at all. Anything outside the
+                    // permitted asset tree is refused rather than falling through to the network.
+                    if (request != null && reqUrl != null) {
+                        val scheme = request.url?.scheme?.lowercase()
+                        val host = request.url?.host?.lowercase()
+                        if (scheme == "https" && host == APP_ASSETS_HOST) {
+                            return try {
+                                val response = assetLoader.shouldInterceptRequest(request.url)
+                                if (response == null) {
+                                    Log.w("TradingzoneWebView", "Asset loader miss: ${request.url?.path}")
+                                    WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null, null)
+                                } else {
+                                    response
+                                }
+                            } catch (e: Exception) {
+                                Log.e("TradingzoneWebView", "Asset load failed for ${request.url?.path}: ${e.message}")
+                                WebResourceResponse("text/plain", "UTF-8", 500, "Asset Error", null, null)
+                            }
+                        }
+                    }
+
                     return super.shouldInterceptRequest(view, request)
                 }
             }
@@ -1045,7 +1253,16 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        webView.loadUrl("file:///android_asset/www/index.html")
+        // Serve the SPA from the HTTPS appassets origin so Advanced Charts can initialise.
+        // `file://` remains accepted by isPermittedUri for the legacy path, but is no longer used.
+        webView.loadUrl(appEntryUrl())
+        handleIncomingBrokerIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingBrokerIntent(intent)
     }
 
     override fun onUserLeaveHint() {
@@ -1063,6 +1280,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestNotificationPermissionIfRequired() {
+        if (!BuildConfig.ENABLE_FCM) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 ActivityCompat.requestPermissions(this, arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQUEST_CODE_NOTIFICATIONS)
@@ -1071,6 +1289,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun fetchFcmTokenSafely() {
+        if (!BuildConfig.ENABLE_FCM) return
         try {
             FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
                 if (task.isSuccessful && !task.result.isNullOrBlank()) {

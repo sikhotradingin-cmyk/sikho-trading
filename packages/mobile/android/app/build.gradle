@@ -9,8 +9,22 @@ android {
         applicationId "com.indianpapertrading"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 38
-        versionName "v1.0.1"
+        // versionCode/versionName can be overridden per build: -PversionCode=43 -PversionName="v1.1.0"
+        versionCode = (project.hasProperty("versionCode") ? project.property("versionCode") : "43").toString().toInteger()
+        versionName = (project.hasProperty("versionName") ? project.property("versionName") : "v1.1.0").toString()
+    }
+
+    // Fail-fast check (A5): when CHART_ENGINE is TV (default), the vendored TradingView library
+    // must be present in assets/www/charting_library before building.
+    def configuredChartEngine = (project.hasProperty("chartEngine") ? project.property("chartEngine") : (System.getenv("CHART_ENGINE") ?: "TV")).toString().trim().toUpperCase()
+    if (configuredChartEngine == "TV") {
+        def tvEntry = file("src/main/assets/www/charting_library/charting_library.js")
+        if (!tvEntry.exists()) {
+            throw new GradleException(
+                "TradingView Advanced Charts is missing at ${tvEntry} while CHART_ENGINE=TV.\n" +
+                "Run: powershell -ExecutionPolicy Bypass -File scripts/vendor-charting-library.ps1"
+            )
+        }
     }
 
     def uploadPropsFile = file("${System.getProperty('user.home')}/.android/sikho-trading-upload.properties")
@@ -24,6 +38,37 @@ android {
     def uploadKeyPassword = System.getenv("SIKHO_UPLOAD_KEY_PASSWORD") ?: uploadProps.getProperty("keyPassword", "")
     def forceDebugKey = project.hasProperty("useDebugKey") && project.property("useDebugKey").toString().toBoolean()
     def hasUploadKey = !forceDebugKey && uploadStorePath && file(uploadStorePath).exists() && uploadStorePassword && uploadKeyAlias && uploadKeyPassword
+
+    // Google Play rejects an upload signed with the Android debug key, and discovering that only
+    // after building a release bundle wastes a full build cycle. `-PrequireUploadKey=true` turns
+    // the silent debug-key fallback into a hard failure so CI/release jobs cannot ship one.
+    def requireUploadKey = project.hasProperty("requireUploadKey") && project.property("requireUploadKey").toString().toBoolean()
+    if (requireUploadKey && !hasUploadKey) {
+        def missing = []
+        if (forceDebugKey) missing << "useDebugKey=true was passed"
+        if (!uploadStorePath) missing << "SIKHO_UPLOAD_STORE_FILE / storeFile"
+        else if (!file(uploadStorePath).exists()) missing << "keystore file not found: ${uploadStorePath}"
+        if (!uploadStorePassword) missing << "SIKHO_UPLOAD_STORE_PASSWORD / storePassword"
+        if (!uploadKeyAlias) missing << "SIKHO_UPLOAD_KEY_ALIAS / keyAlias"
+        if (!uploadKeyPassword) missing << "SIKHO_UPLOAD_KEY_PASSWORD / keyPassword"
+        throw new GradleException(
+            "Release build requires the upload keystore but it is not configured:\n  - " +
+                missing.join("\n  - ") +
+                "\nCreate ${System.getProperty('user.home')}/.android/sikho-trading-upload.properties " +
+                "or export the SIKHO_UPLOAD_* variables. Pass -PuseDebugKey=true explicitly for a " +
+                "throwaway local release build."
+        )
+    }
+
+    // -PtestAds=true swaps the production AdMob unit IDs for Google's documented sample units so a
+    // closed test can be exercised without generating invalid production traffic. Default: false.
+    def useTestAds = project.hasProperty("testAds") && project.property("testAds").toString().toBoolean()
+    def sampleAdMobAppId = "ca-app-pub-3940256099942544~3347511713"
+    def sampleBannerUnit = "ca-app-pub-3940256099942544/9214589741"
+    def sampleInterstitialUnit = "ca-app-pub-3940256099942544/1033173712"
+    def sampleAppOpenUnit = "ca-app-pub-3940256099942544/9257395921"
+    def sampleRewardedUnit = "ca-app-pub-3940256099942544/5224354917"
+    def extraAllowedLinkHosts = (project.hasProperty("extraAllowedLinkHosts") ? project.property("extraAllowedLinkHosts").toString() : (System.getenv("EXTRA_ALLOWED_LINK_HOSTS") ?: "")).replace("\\", "\\\\").replace("\"", "\\\"")
 
     signingConfigs {
         if (hasUploadKey) {
@@ -42,6 +87,8 @@ android {
 
     def prodServerUrl = project.hasProperty("serverUrl") ? project.property("serverUrl") : (System.getenv("SERVER_URL") ?: "https://sikho-trading-api.onrender.com")
     def debugServerUrl = project.hasProperty("debugServerUrl") ? project.property("debugServerUrl") : (System.getenv("DEBUG_SERVER_URL") ?: "https://sikho-trading-api.onrender.com")
+    def fcmEnabled = (project.hasProperty("enableFcm") ? project.property("enableFcm").toString() : (System.getenv("ENABLE_FCM") ?: "false")).toBoolean()
+    def rawTestDeviceIds = (project.hasProperty("admobTestDeviceIds") ? project.property("admobTestDeviceIds").toString() : (System.getenv("ADMOB_TEST_DEVICE_IDS") ?: "")).replace("\\", "\\\\").replace("\"", "\\\"")
 
     buildTypes {
         debug {
@@ -50,30 +97,58 @@ android {
             resValue "string", "app_name", "Sikho Trading Ads QA"
             debuggable true
             buildConfigField "String", "APP_OPEN_AD_UNIT_ID", "\"ca-app-pub-3940256099942544/9257395921\""
+            buildConfigField "boolean", "USE_TEST_ADS", "true"
             manifestPlaceholders = [
                 admobAppId: "ca-app-pub-3940256099942544~3347511713"
             ]
             buildConfigField "String", "BANNER_AD_UNIT_ID", "\"ca-app-pub-3940256099942544/9214589741\""
             buildConfigField "String", "INTERSTITIAL_AD_UNIT_ID", "\"ca-app-pub-3940256099942544/1033173712\""
+            buildConfigField "String", "REWARDED_AD_UNIT_ID", "\"${sampleRewardedUnit}\""
+            buildConfigField "String", "EXTRA_ALLOWED_LINK_HOSTS", "\"${extraAllowedLinkHosts}\""
             buildConfigField "String", "DEFAULT_SERVER_URL", "\"${debugServerUrl}\""
             buildConfigField "boolean", "ENABLE_DEV_SERVER_PICKER", "true"
+            buildConfigField "boolean", "ENABLE_FCM", "${fcmEnabled}"
+            buildConfigField "String", "ADMOB_TEST_DEVICE_IDS", "\"${rawTestDeviceIds}\""
         }
         release {
             signingConfig(hasUploadKey ? signingConfigs.upload : signingConfigs.debug)
             def appOpenUnit = System.getenv("APP_OPEN_AD_UNIT_ID") ?: ""
-            if (appOpenUnit.startsWith("ca-app-pub-3940256099942544/")) {
-                throw new GradleException("Google demo ad units must not be used in release builds")
+            def rewardedUnit = System.getenv("REWARDED_AD_UNIT_ID") ?: ""
+            if (!useTestAds && (appOpenUnit.startsWith("ca-app-pub-3940256099942544/") || rewardedUnit.startsWith("ca-app-pub-3940256099942544/"))) {
+                throw new GradleException(
+                    "Google sample ad units must not be used in release builds. " +
+                        "Pass -PtestAds=true to build an intentional closed-test bundle instead."
+                )
             }
-            buildConfigField "String", "APP_OPEN_AD_UNIT_ID", "\"${appOpenUnit}\""
+            // Explicit -PtestAds=true is the only path that may carry sample unit IDs into a release.
+            // Blank APP_OPEN_AD_UNIT_ID / REWARDED_AD_UNIT_ID stay blank so those formats self-disable
+            // cleanly instead of crashing or serving junk.
+            def resolvedAppOpenUnit = useTestAds ? sampleAppOpenUnit : appOpenUnit
+            def resolvedRewardedUnit = useTestAds ? sampleRewardedUnit : rewardedUnit
+            buildConfigField "String", "APP_OPEN_AD_UNIT_ID", "\"${resolvedAppOpenUnit}\""
+            buildConfigField "String", "REWARDED_AD_UNIT_ID", "\"${resolvedRewardedUnit}\""
+            buildConfigField "String", "EXTRA_ALLOWED_LINK_HOSTS", "\"${extraAllowedLinkHosts}\""
+            buildConfigField "boolean", "USE_TEST_ADS", "${useTestAds}"
             minifyEnabled false
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
             manifestPlaceholders = [
-                admobAppId: "ca-app-pub-3649125435732222~6082535411"
+                admobAppId: useTestAds ? sampleAdMobAppId : "ca-app-pub-3649125435732222~6082535411"
             ]
-            buildConfigField "String", "BANNER_AD_UNIT_ID", "\"ca-app-pub-3649125435732222/1906506742\""
-            buildConfigField "String", "INTERSTITIAL_AD_UNIT_ID", "\"ca-app-pub-3649125435732222/6775690042\""
+            buildConfigField "String", "BANNER_AD_UNIT_ID", "\"${useTestAds ? sampleBannerUnit : 'ca-app-pub-3649125435732222/1906506742'}\""
+            buildConfigField "String", "INTERSTITIAL_AD_UNIT_ID", "\"${useTestAds ? sampleInterstitialUnit : 'ca-app-pub-3649125435732222/6775690042'}\""
             buildConfigField "String", "DEFAULT_SERVER_URL", "\"${prodServerUrl}\""
             buildConfigField "boolean", "ENABLE_DEV_SERVER_PICKER", "false"
+            buildConfigField "boolean", "ENABLE_FCM", "${fcmEnabled}"
+            buildConfigField "String", "ADMOB_TEST_DEVICE_IDS", "\"${rawTestDeviceIds}\""
+        }
+    }
+
+    // FCM manifest gating: ENABLE_FCM=false (the default) must not even declare the push service
+    // or the POST_NOTIFICATIONS runtime permission, otherwise the published data-safety form would
+    // claim a capability the binary cannot use.
+    sourceSets {
+        release {
+            manifest.srcFile(fcmEnabled ? "src/release/AndroidManifest-fcm.xml" : "src/release/AndroidManifest.xml")
         }
     }
 

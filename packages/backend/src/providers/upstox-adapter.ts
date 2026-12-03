@@ -30,6 +30,7 @@ import { isPlaceholderCredential } from '../config.js';
 
 export interface UpstoxConfig {
   analyticsToken?: string;
+  accessToken?: string;
 }
 
 /**
@@ -556,19 +557,32 @@ export class UpstoxAdapter implements IMarketDataProvider {
 
   constructor(private cfg: UpstoxConfig) { }
 
+  private resolveConfiguredToken(): string | null {
+    const analytics = this.cfg.analyticsToken?.trim();
+    if (analytics && !isPlaceholderCredential(analytics)) return analytics;
+    const access = this.cfg.accessToken?.trim();
+    if (access && !isPlaceholderCredential(access)) return access;
+    return null;
+  }
+
   private hasConfiguredToken(): boolean {
-    const t = this.cfg.analyticsToken?.trim();
-    return Boolean(t && !isPlaceholderCredential(t));
+    return this.resolveConfiguredToken() !== null;
   }
 
   private getAuthHeaders(): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
     };
-    if (this.hasConfiguredToken()) {
-      headers['Authorization'] = `Bearer ${this.cfg.analyticsToken!.trim()}`;
+    const token = this.resolveConfiguredToken();
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
     }
     return headers;
+  }
+
+  /** Loads only the local/remote BOD master into memory without opening a WebSocket or quote polling timer. */
+  public async initMasterOnly(): Promise<void> {
+    await this.loadInstrumentsFromMaster();
   }
 
   public async init(): Promise<void> {

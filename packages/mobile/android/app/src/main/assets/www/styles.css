@@ -1143,18 +1143,26 @@ html, body {
 }
 
 .summary-big-val {
-  font-size: 22px;
+  font-size: clamp(16px, 4.8vw, 22px);
   font-weight: 700;
   color: var(--text-on-black-primary);
   font-variant-numeric: tabular-nums;
   margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .summary-sub-val {
-  font-size: 14.5px;
+  font-size: clamp(12px, 3.6vw, 14.5px);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .paper-badge-header {
@@ -1275,14 +1283,10 @@ html, body {
 .chart-meta-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 2px;
-  padding-right: 14px;
-  overflow-x: auto;
-  white-space: nowrap;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-  overscroll-behavior-x: contain;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  margin-top: 3px;
+  padding-right: 4px;
 }
 .chart-meta-row::-webkit-scrollbar {
   display: none;
@@ -1305,11 +1309,11 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 6px 10px;
   background: var(--bg-midnight);
   border-bottom: 1px solid var(--surface-dark-border);
-  overflow-x: auto;
   flex-shrink: 0;
 }
 
@@ -1735,6 +1739,166 @@ html, body {
   border-top: 1px dashed var(--surface-light-border);
   padding-top: 6px;
   line-height: 1.35;
+}
+
+/* Statutory Charges Breakdown Drawer */
+.charges-breakdown-drawer {
+  margin: 10px 0 14px 0;
+  border: 1px solid var(--surface-light-border);
+  border-radius: 12px;
+  background: var(--surface-light-secondary);
+  overflow: hidden;
+  transition: all 180ms ease;
+}
+
+.charges-drawer-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-on-white-primary);
+  list-style: none;
+  user-select: none;
+}
+
+.charges-drawer-summary::-webkit-details-marker {
+  display: none;
+}
+
+.charges-drawer-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.charges-drawer-title {
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+.charges-summary-val {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-accent, #2563EB);
+}
+
+.charges-drawer-arrow {
+  font-size: 11px;
+  transition: transform 200ms ease;
+  color: var(--text-on-white-secondary);
+}
+
+details[open].charges-breakdown-drawer .charges-drawer-arrow {
+  transform: rotate(180deg);
+}
+
+.charges-drawer-content {
+  padding: 8px 12px 10px;
+  border-top: 1px dashed var(--surface-light-border);
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.charges-item-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  color: var(--text-on-white-secondary);
+}
+
+.charges-item-val {
+  color: var(--text-on-white-primary);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.charges-item-total {
+  border-top: 1px solid var(--surface-light-border);
+  margin-top: 4px;
+  padding-top: 6px;
+}
+
+.charges-item-total .charges-item-label,
+.charges-item-total .charges-item-val {
+  color: var(--text-on-white-primary);
+  font-weight: 700;
+}
+
+.charges-breakeven-row {
+  background: rgba(37, 99, 235, 0.08);
+  border: 1px dashed rgba(37, 99, 235, 0.25);
+  border-radius: 6px;
+  padding: 5px 8px;
+  margin-top: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.charges-breakeven-row .charges-item-label {
+  color: var(--text-accent, #2563EB);
+  font-weight: 600;
+}
+
+.charges-breakeven-row .charges-item-val {
+  color: var(--text-accent, #2563EB);
+  font-weight: 700;
+}
+
+/* Dark mode adjustments for charges breakdown drawer */
+[data-theme="dark"] .charges-breakdown-drawer,
+.theme-dark .charges-breakdown-drawer {
+  background: var(--surface-dark-secondary, #1B2230);
+  border-color: var(--surface-dark-border, #283347);
+}
+
+[data-theme="dark"] .charges-drawer-summary,
+.theme-dark .charges-drawer-summary {
+  color: var(--text-on-dark-primary, #F8FAFC);
+}
+
+[data-theme="dark"] .charges-drawer-content,
+.theme-dark .charges-drawer-content {
+  border-top-color: var(--surface-dark-border, #283347);
+}
+
+[data-theme="dark"] .charges-item-row,
+.theme-dark .charges-item-row {
+  color: var(--text-on-dark-secondary, #94A3B8);
+}
+
+[data-theme="dark"] .charges-item-val,
+.theme-dark .charges-item-val {
+  color: var(--text-on-dark-primary, #F8FAFC);
+}
+
+[data-theme="dark"] .charges-item-total,
+.theme-dark .charges-item-total {
+  border-top-color: var(--surface-dark-border, #283347);
+}
+
+[data-theme="dark"] .charges-item-total .charges-item-label,
+[data-theme="dark"] .charges-item-total .charges-item-val,
+.theme-dark .charges-item-total .charges-item-label,
+.theme-dark .charges-item-total .charges-item-val {
+  color: var(--text-on-dark-primary, #F8FAFC);
+}
+
+[data-theme="dark"] .charges-breakeven-row,
+.theme-dark .charges-breakeven-row {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+[data-theme="dark"] .charges-breakeven-row .charges-item-label,
+[data-theme="dark"] .charges-breakeven-row .charges-item-val,
+.theme-dark .charges-breakeven-row .charges-item-label,
+.theme-dark .charges-breakeven-row .charges-item-val {
+  color: #38BDF8;
 }
 
 /* Chart Replay Bar */
@@ -3505,6 +3669,64 @@ html, body, #app-root, #screen-main {
 .order-price-val {
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.order-price-grid, .trade-price-grid {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0 8px;
+  padding: 6px 10px;
+  background: var(--bg-surface-secondary, rgba(0, 0, 0, 0.03));
+  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.06));
+  border-radius: 8px;
+}
+[data-theme="dark"] .order-price-grid,
+[data-theme="dark"] .trade-price-grid {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+.order-price-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.order-price-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-secondary, #64748B);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.order-price-num {
+  font-size: 13.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary, #0F172A);
+  margin-top: 2px;
+}
+.order-price-num.is-open {
+  color: #D97706;
+  font-weight: 600;
+}
+[data-theme="dark"] .order-price-num.is-open {
+  color: #FBBF24;
+}
+.order-price-num.is-buy {
+  color: #15803D;
+}
+[data-theme="dark"] .order-price-num.is-buy {
+  color: #4ADE80;
+}
+.order-price-num.is-sell {
+  color: #B91C1C;
+}
+[data-theme="dark"] .order-price-num.is-sell {
+  color: #F87171;
 }
 .order-time,
 .history-time {
@@ -3704,7 +3926,7 @@ html, body, #app-root, #screen-main {
 }
 
 /* =========================================================================
-   KLINECHART MOBILE INDICATOR & DRAWING WORKSPACE STYLES
+   TRADINGVIEW MOBILE INDICATOR & DRAWING WORKSPACE STYLES
    ========================================================================= */
 .indicator-bottom-sheet, .drawings-bottom-sheet {
   max-height: 85vh;
@@ -3955,3 +4177,126 @@ html, body, #app-root, #screen-main {
 
 
 
+
+
+/* ==========================================================================
+   DATA MODE CHIP, BROKER CONNECT SHEET, REFERRAL DISCLOSURE & REWARDED AD
+   ========================================================================== */
+.data-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 14px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+.data-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.data-mode-chip.live {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #059669;
+}
+[data-theme="dark"] .data-mode-chip.live {
+  color: #34D399;
+}
+.data-mode-connect-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+  color: var(--primary-accent, #0284C7);
+  cursor: pointer;
+  white-space: nowrap;
+}
+[data-theme="dark"] .data-mode-connect-cta {
+  color: #38BDF8;
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+.broker-expired-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.4);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.broker-reconnect-btn {
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: none;
+  background: #F59E0B;
+  color: #0F172A;
+  font-size: 11.5px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.broker-trust-copy {
+  font-size: 12.5px;
+  line-height: 1.5;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+.broker-row-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+.broker-row-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.broker-row-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+.broker-coming-soon-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+.referral-disclosure-text {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}

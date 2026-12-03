@@ -2,7 +2,14 @@ node_modules/
 dist/
 .env
 **/.env
+
+# TradingView Advanced Charts is licensed material and must never be committed to this remote.
+# Vendor it locally before building: scripts/vendor-charting-library.ps1
+charting_library/
+packages/mobile/android/app/src/main/assets/www/charting_library/
 **/.env.*
+!.env.example
+!packages/backend/.env.example
 packages/backend/.env
 *.log
 .DS_Store
